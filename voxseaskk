@@ -1,0 +1,3814 @@
+-- SXSPECT: Vox Seas (GameId 7174773198), UI + game script in a single file.
+-- Part 1 builds the window and the Hub (Millenium UI, Home tab, Misc tab, saved settings).
+-- Part 2 is the Vox Seas script: it receives the Hub and builds its tabs on it.
+-- Part 3 connects them: Hub = UI(info), game(Hub), then Hub:Finish() adds Misc and restores saved settings.
+
+local SXSPECT_INFO = { name = "Vox Seas", file = "vox_seas" }
+
+----------------------------------------------------------------------------------------------------------------
+-- PART 1: UI (returns function(info) -> Hub)
+----------------------------------------------------------------------------------------------------------------
+local createHub = (function()
+-- SXSPECT shared UI: the window (Millenium library), the Home tab, the common Misc features and saved settings.
+-- Returns function(info) -> Hub. The loader hands the Hub to the game's file, then calls Hub:Finish().
+-- Game files build their pages with:
+-- local A, B = Hub:Tab("Farming", nil, { "Main", "Settings" }) -- a sidebar tab with sub-pages (one page if omitted)
+-- A:CreateSection("What to do", "left") -- a box in the left/right column (alternates if omitted)
+-- (tabs and boxes get a Lucide icon from their name, NAMED_ICONS below; Hub:Tab's 2nd / CreateSection's 3rd arg overrides)
+-- Hub:Toggle(A, name, key, desc) / Hub:Slider / Hub:Dropdown / Hub:Button / Hub:Paragraph -- go in A's latest box
+-- Elements keep the old Set calls: el:Set({ CurrentValue = v }), dropdown:Set({ Options = {...}, CurrentOption = { v } }),
+-- paragraph:Set({ Text = "..." }).
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local GuiService = game:GetService("GuiService")
+
+
+local lp = Players.LocalPlayer
+local env = getgenv and getgenv() or _G
+
+
+-- What this executor offers. Executors name the same thing differently (Wave, Synapse, Xeno, Solara, Delta, Codex,
+-- Fluxus...), and the free ones lack some: everything in the hub asks here instead of calling a global itself.
+local Exec = {
+ request = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request),
+ queueOnTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport),
+ clipboard = setclipboard or toclipboard or set_clipboard or (Clipboard and Clipboard.set),
+ files = type(readfile) == "function" and type(writefile) == "function" and type(isfile) == "function",
+}
+-- require for a game's ModuleScript. Executors differ here, phones most: some only allow it at the game scripts' own
+-- thread identity (2), some only through Roblox's own require (getrenv). Each way is tried in turn, and the one that
+-- worked is remembered for the Executor check.
+local function setIdentity(n)
+ local set = setthreadidentity or set_thread_identity or setidentity or (syn and syn.set_thread_identity)
+ if set then pcall(set, n) end
+end
+local function getIdentity()
+ local get = getthreadidentity or get_thread_identity or getidentity or (syn and syn.get_thread_identity)
+ if not get then return nil end
+ local ok, n = pcall(get)
+ return ok and n or nil
+end
+Exec.requireWay = "not tried"
+function Exec.require(module)
+ local ok, result = pcall(require, module)
+ if ok then Exec.requireWay = "require" return result end
+ local before = getIdentity()
+ if before then
+ setIdentity(2)
+ local ok2, result2 = pcall(require, module)
+ setIdentity(before)
+ if ok2 then Exec.requireWay = "require at identity 2" return result2 end
+ end
+ local renv = getrenv and getrenv()
+ if renv and type(renv.require) == "function" and renv.require ~= require then
+ local ok3, result3 = pcall(renv.require, module)
+ if ok3 then Exec.requireWay = "getrenv().require" return result3 end
+ end
+ Exec.requireWay = "failed: " .. tostring(result)
+ error(result, 2)
+end
+
+
+local function ensureFolder()
+ if makefolder and isfolder and not isfolder("SXSPECT") then pcall(makefolder, "SXSPECT") end
+end
+-- where the window lives: the executor's hidden UI folder, else CoreGui if it lets us in, else the player's own UI
+local function guiParent()
+ if gethui then
+ local ok, holder = pcall(gethui)
+ if ok and typeof(holder) == "Instance" then return holder end
+ end
+ local probe = Instance.new("Folder")
+ local ok = pcall(function() probe.Parent = game:GetService("CoreGui") end)
+ probe:Destroy()
+ if ok then return game:GetService("CoreGui") end
+ return lp:WaitForChild("PlayerGui")
+end
+local DISCORD_INVITE = "XsZg5x57EU"
+-- pinned to the commit that was read through before use, so a later change upstream can't change what runs here
+local LIBRARY_URL = "https://raw.githubusercontent.com/i77lhm/Libraries/402ec20b9b035fb02e59adf626fb8ef3b381563f/Millenium/Library.lua"
+
+
+-- Lucide icons on Roblox sprite sheets: name -> { asset, x, y } of a 48x48 cell (copied from Rayfield's icons.lua)
+local ICONS = {
+ home = { 16898613509, 820, 147 }, swords = { 16898613777, 967, 759 }, user = { 16898613869, 661, 869 },
+ gem = { 16898613353, 918, 857 }, settings = { 16898613777, 771, 257 }, sparkles = { 16898613777, 918, 49 },
+ users = { 16898613869, 967, 98 }, ["list-checks"] = { 16898613509, 404, 967 }, info = { 16898613509, 612, 869 },
+ compass = { 16898613044, 514, 967 }, skull = { 16898613777, 49, 869 }, shield = { 16898613777, 869, 0 },
+ gauge = { 16898613353, 771, 955 }, anvil = { 16898612629, 820, 612 }, package = { 16898613613, 918, 196 },
+ gift = { 16898613353, 820, 955 }, cherry = { 16898612819, 612, 967 }, eye = { 16898613353, 771, 563 },
+ ["user-round"] = { 16898613869, 967, 563 }, server = { 16898613777, 771, 0 }, zap = { 16898613869, 918, 906 },
+ target = { 16898613869, 514, 771 }, ["scroll-text"] = { 16898613699, 967, 759 }, fish = { 16898613353, 869, 147 },
+ navigation = { 16898613613, 771, 759 }, crown = { 16898613044, 404, 918 }, coins = { 16898613509, 257, 869 },
+}
+-- old Material names some game files still pass, and guesses from a tab's or box's own name
+local ICON_ALIASES = { bolt = "zap", person = "user", auto_awesome = "sparkles" }
+local NAMED_ICONS = {
+ Home = "home", Welcome = "sparkles", Community = "users", Farming = "swords", Character = "user",
+ ["Loot & Visuals"] = "gem", Misc = "settings", Main = "zap", Player = "user", Event = "sparkles",
+ ["What to do"] = "list-checks", ["Right now"] = "info", Fighting = "swords", ["Boss rooms"] = "skull",
+ ["Movement and range"] = "compass", Gear = "shield", Stats = "gauge", ["Auto craft"] = "anvil",
+ ["Pick what to craft (these go first)"] = "package", You = "user", Progress = "scroll-text", Rewards = "gift",
+ Fruits = "cherry", ESP = "eye", Flying = "navigation", Server = "server", SXSPECT = "settings", Status = "info",
+ Coins = "coins", Gun = "target", Visuals = "eye", Training = "gauge", Shop = "package", ["Auto farm"] = "swords",
+ Bosses = "crown", ["Sea Beast"] = "fish", Weapon = "swords", Movement = "compass", Skills = "zap", Mastery = "crown",
+ Fishing = "fish", ["Fruit sniper"] = "target", World = "compass", Islands = "navigation", ["Boss server hop"] = "server",
+ Codes = "gift", ["Auto buy"] = "coins", ["Discord alerts"] = "users", Profiles = "list-checks", ["Sea events"] = "shield", ["At sea"] = "navigation",
+}
+local function setIcon(image, name)
+ local icon = ICONS[ICON_ALIASES[name] or name]
+ if not (icon and image and image:IsA("ImageLabel")) then return end
+ image.Image = "rbxassetid://" .. icon[1]
+ image.ImageRectSize = Vector2.new(48, 48)
+ image.ImageRectOffset = Vector2.new(icon[2], icon[3])
+end
+
+
+return function(info)
+ -- The library only listens to the mouse (sliders, dragging the window, colour pickers), so on a phone a slider
+ -- never moved. Touch input counts as the mouse for it here; the source is pinned, so these patterns can't drift.
+ local function withTouch(src)
+ src = src:gsub('Text = "Dropdown";', 'Text = cfg.name or "Dropdown";') -- (the library forgets a dropdown's name)
+ -- executors without CoreGui access, files or custom assets (Xeno, Solara, some phones): the window goes where
+ -- it can, and the library's own font files fall back to Roblox's Gotham
+ src = src:gsub('local coregui = game:GetService%("CoreGui"%)', 'local coregui = (getgenv and getgenv().__SXGuiParent) or game:GetService("CoreGui")')
+ src = src:gsub("makefolder%(library%.directory %.%. path%)", "if makefolder then pcall(makefolder, library.directory .. path) end")
+ src = src:gsub("function Register_Font%(Name, Weight, Style, Asset%)",
+ "function Register_Font(...) local ok, r = pcall(Register_Font_Raw, ...) return ok and r or nil end function Register_Font_Raw(Name, Weight, Style, Asset)")
+ src = src:gsub("small = Font%.new%(Medium, Enum%.FontWeight%.Regular, Enum%.FontStyle%.Normal%);",
+ "small = Medium and Font.new(Medium, Enum.FontWeight.Regular, Enum.FontStyle.Normal) or Font.fromEnum(Enum.Font.Gotham);")
+ src = src:gsub("font = Font%.new%(SemiBold, Enum%.FontWeight%.Regular, Enum%.FontStyle%.Normal%)",
+ "font = SemiBold and Font.new(SemiBold, Enum.FontWeight.Regular, Enum.FontStyle.Normal) or Font.fromEnum(Enum.Font.GothamMedium)")
+ src = src:gsub("input%.UserInputType == Enum%.UserInputType%.MouseMovement",
+ "(input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch)")
+ return (src:gsub("input%.UserInputType == Enum%.UserInputType%.MouseButton1([^%w])",
+ "(input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch)%1"))
+ end
+ env.__SXGuiParent = guiParent()
+ local okLib, Library = pcall(function() return loadstring(withTouch(game:HttpGet(LIBRARY_URL, true)))() end)
+ assert(okLib and Library, "SXSPECT: the UI library failed to load: " .. tostring(Library))
+
+
+ local Hub = { Library = Library, Info = info, S = {}, Alive = true, Exec = Exec, Require = Exec.require }
+ env.SXSPECT = Hub
+ local S = Hub.S
+ local onStop, elements, kinds = {}, {}, {}
+
+
+ ---------------------------------------------------------------- UI thread
+ -- Some game functions strip the capability of the thread that calls them, and from then on that thread can't build
+ -- or refresh the window ("lacking capability Plugin"). Every UI change runs on this thread, started before any of that.
+ local uiJobs, uiThread = {}, nil
+ task.spawn(function()
+ uiThread = coroutine.running()
+ while true do
+ local job = table.remove(uiJobs, 1)
+ if job then job() else task.wait() end
+ end
+ end)
+ local function onUi(fn, ...)
+ if coroutine.running() == uiThread then return fn(...) end
+ local args, result = table.pack(...), nil
+ table.insert(uiJobs, function() result = table.pack(pcall(fn, table.unpack(args, 1, args.n))) end)
+ while not result do task.wait() end
+ if not result[1] then error(result[2], 2) end
+ return table.unpack(result, 2, result.n)
+ end
+
+
+ -- Some game functions strip the Plugin capability of the calling thread (Throw Food's Dreamland.IsActive...);
+ -- game modules call such functions through here so their own thread stays usable
+ function Hub.Isolated(fn, ...)
+ local args, result = table.pack(...), nil
+ task.spawn(function() result = table.pack(pcall(fn, table.unpack(args, 1, args.n))) end)
+ while not result do task.wait() end
+ if not result[1] then error(result[2], 2) end
+ return table.unpack(result, 2, result.n)
+ end
+
+
+ ---------------------------------------------------------------- saved settings (one file per game)
+ local SAVE = "SXSPECT/" .. info.file .. ".json"
+ local saved, restoring = {}, true
+ pcall(function()
+ if Exec.files and isfile(SAVE) then saved = HttpService:JSONDecode(readfile(SAVE)) end
+ end)
+ local function remember(key, value)
+ S[key] = value
+ if restoring or not Exec.files then return end
+ saved[key] = value
+ pcall(function()
+ ensureFolder()
+ writefile(SAVE, HttpService:JSONEncode(saved))
+ end)
+ end
+
+
+ ---------------------------------------------------------------- window + Home
+ local touchOnly = UIS.TouchEnabled and not UIS.KeyboardEnabled -- a phone or tablet
+ local HIDE_HINT = touchOnly and "The SX button hides or shows this window." or "RightShift hides or shows the window."
+ local Window = onUi(function()
+ local window = Library:window({ name = "SX", suffix = "SPECT", gameInfo = info.name, size = UDim2.fromOffset(720, 540) })
+ window.items.other_info.Text = '<font color="rgb(72, 72, 73)">' .. (touchOnly and "SX button" or "RightShift") .. ' hides / shows · </font>sxspect.com'
+ return window
+ end)
+ Hub.Window = Window
+ local gui = Library.items -- the window's ScreenGui
+ onUi(function()
+ for _, holder in ipairs({ gui, Library.other }) do
+ if typeof(holder) == "Instance" and holder:IsA("ScreenGui") then holder.ResetOnSpawn = false end
+ end
+ end)
+
+
+ -- Phones: the 720x540 window covered the whole screen. It's scaled down to fit (90% of the width, 80% of the
+ -- height at most, never bigger than normal) and centred; and since there's no RightShift, a small draggable SX
+ -- button shows and hides it.
+ onUi(function()
+ local main = Window.items.main
+ local fitScale = Instance.new("UIScale")
+ fitScale.Parent = main
+ local function fit()
+ local view = workspace.CurrentCamera.ViewportSize
+ local s = math.min(1, view.X * 0.9 / 720, view.Y * 0.8 / 540)
+ if math.abs(s - fitScale.Scale) < 0.01 then return end
+ fitScale.Scale = s
+ main.Position = UDim2.fromOffset(math.floor((view.X - 720 * s) / 2), math.floor((view.Y - 540 * s) / 2))
+ end
+ fitScale.Scale = 0 -- (so the first fit() always places it)
+ fit()
+ workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
+ end)
+ if touchOnly then
+ onUi(function()
+ local holder = Instance.new("ScreenGui")
+ holder.Name = "\0"
+ holder.ResetOnSpawn = false
+ holder.DisplayOrder = 999
+ holder.Parent = gui.Parent
+ local button = Instance.new("TextButton")
+ button.Size = UDim2.fromOffset(46, 46)
+ button.Position = UDim2.new(0, 12, 0.5, -23)
+ button.BackgroundColor3 = Color3.fromRGB(14, 14, 16)
+ button.TextColor3 = Color3.fromRGB(255, 255, 255)
+ button.Font = Enum.Font.GothamBold
+ button.TextSize = 16
+ button.Text = "SX"
+ button.AutoButtonColor = true
+ button.Parent = holder
+ Instance.new("UICorner", button).CornerRadius = UDim.new(1, 0)
+ local stroke = Instance.new("UIStroke", button)
+ stroke.Color = Color3.fromRGB(60, 60, 70)
+ -- drag it out of the way; a tap (it moved less than 8 px) toggles the window
+ local downAt, startPos, moved
+ button.InputBegan:Connect(function(input)
+ if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+ downAt, startPos, moved = input.Position, button.Position, false
+ end
+ end)
+ UIS.InputChanged:Connect(function(input)
+ if downAt and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+ local delta = input.Position - downAt
+ if delta.Magnitude > 8 then moved = true end
+ if moved then button.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y) end
+ end
+ end)
+ UIS.InputEnded:Connect(function(input)
+ if downAt and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+ if not moved and gui then gui.Enabled = not gui.Enabled end
+ downAt = nil
+ end
+ end)
+ end)
+ end
+
+
+ -- Open the Discord invite in the Discord app (its local RPC port, the way discord.com's own invite pages do it).
+ -- At most once a day: the fruit sniper reloads the hub after every server hop and shouldn't pop it each time.
+ local function openDiscord()
+ local req = Exec.request
+ if not req then return false end
+ local ok, res = pcall(req, {
+ Url = "http://127.0.0.1:6463/rpc?v=1", Method = "POST",
+ Headers = { ["Content-Type"] = "application/json", Origin = "https://discord.com" },
+ Body = HttpService:JSONEncode({ cmd = "INVITE_BROWSER", nonce = HttpService:GenerateGUID(false), args = { code = DISCORD_INVITE } }),
+ })
+ return ok and type(res) == "table" and (res.StatusCode or 0) < 400
+ end
+ Hub.OpenDiscord = openDiscord
+ task.spawn(function()
+ local STAMP = "SXSPECT/discord-shown.txt"
+ if not Exec.files then return end -- (it couldn't remember the day, and would open Discord on every start)
+ local last = tonumber(isfile(STAMP) and readfile(STAMP) or "") or 0
+ if os.time() - last < 86400 then return end
+ if openDiscord() then pcall(function()
+ ensureFolder()
+ writefile(STAMP, tostring(os.time()))
+ end) end
+ end)
+
+
+ -- the library ignores a tab's icon (it always draws its default one), so the newest tab button gets it here
+ local function tabIcon(name, icon)
+ local newest
+ for _, child in ipairs(Window.items.button_holder:GetChildren()) do if child:IsA("TextButton") then newest = child end end
+ setIcon(newest and newest:FindFirstChildWhichIsA("ImageLabel"), icon or NAMED_ICONS[name])
+ end
+
+
+ local pages = {}
+ local function newPage(raw)
+ local page = { raw = raw, columns = {}, made = 0, current = nil }
+ function page:CreateSection(name, side, icon)
+ return onUi(function()
+ local index = side == "right" and 2 or side == "left" and 1 or page.made % 2 + 1
+ for i = 1, index do
+ page.columns[i] = page.columns[i] or { raw = raw:column({}), sections = {} }
+ end
+ local section = { raw = page.columns[index].raw:section({ name = name, default = true }) }
+ pcall(setIcon, section.raw.items and section.raw.items.Icon, icon or NAMED_ICONS[name])
+ table.insert(page.columns[index].sections, section)
+ page.made += 1
+ page.current = section
+ return section
+ end)
+ end
+ table.insert(pages, page)
+ return page
+ end
+ -- the box an element goes into: the page's latest one
+ local function box(page)
+ if not page.current then page:CreateSection("General") end
+ return page.current.raw
+ end
+
+
+ onUi(function()
+ Window:seperator({ name = "SXSPECT" })
+ local home = newPage(Window:tab({ name = "Home", tabs = { "Welcome" } }))
+ pcall(tabIcon, "Home")
+ home:CreateSection("Welcome", "left")
+ box(home):label({ name = "SXSPECT for " .. info.name, info = "Pick a tab on the left and switch on what you want. "
+ .. "Every option says what it does right under its name.\n\nYour choices are saved for this game and come back "
+ .. "next time.\n\n" .. HIDE_HINT .. " \"Close SXSPECT\" in Misc turns everything off." })
+ home:CreateSection("Community", "right")
+ box(home):label({ name = "Discord", info = "News, help and new games: discord.gg/" .. DISCORD_INVITE })
+ box(home):button({ name = "Open Discord", callback = function()
+ task.spawn(function()
+ if not openDiscord() then Hub:Notify("Discord", "Couldn't open the Discord app (is it running?). Use Copy Discord invite.") end
+ end)
+ end })
+ box(home):button({ name = "Copy Discord invite", callback = function()
+ local copied = Exec.clipboard and pcall(Exec.clipboard, "https://discord.gg/" .. DISCORD_INVITE)
+ Hub:Notify("Discord", (copied and "Invite copied: " or "Your executor can't copy. The invite is ") .. "discord.gg/" .. DISCORD_INVITE)
+ end })
+ Window:seperator({ name = info.name })
+ end)
+
+
+ ---------------------------------------------------------------- elements for game files
+ local function wrap(el, kind)
+ local w = { raw = el }
+ function w:Set(t)
+ return onUi(function()
+ if kind == "paragraph" then
+ if t.Text and el.items.info then el.items.info.Text = t.Text end
+ elseif kind == "dropdown" then
+ local current = t.CurrentOption and t.CurrentOption[1] or Library.flags[el.flag]
+ if t.Options then el.refresh_options(t.Options) end
+ if current ~= nil then el.set(current) end
+ elseif t.CurrentValue ~= nil then
+ el.set(t.CurrentValue)
+ end
+ end)
+ end
+ return w
+ end
+
+
+ function Hub:Tab(name, icon, subtabs)
+ return onUi(function()
+ local raws = { Window:tab({ name = name, tabs = subtabs or { name } }) }
+ pcall(tabIcon, name, icon)
+ local made = {}
+ for i, raw in ipairs(raws) do made[i] = newPage(raw) end
+ return table.unpack(made)
+ end)
+ end
+ function Hub:Toggle(page, name, key, desc)
+ S[key] = S[key] or false
+ local el = onUi(function()
+ return box(page):toggle({ name = name, info = desc, type = "toggle", seperator = true, flag = "SX_" .. key,
+ callback = function(v) remember(key, v) end })
+ end)
+ elements[key], kinds[key] = el, "toggle"
+ return wrap(el, "toggle")
+ end
+ function Hub:Slider(page, name, key, min, max, default)
+ S[key] = default
+ local el = onUi(function()
+ return box(page):slider({ name = name, min = min, max = max, default = default, interval = 1, flag = "SX_" .. key,
+ callback = function(v) remember(key, v) end })
+ end)
+ elements[key], kinds[key] = el, "slider"
+ return wrap(el, "slider")
+ end
+ -- Single-choice dropdown; S[key] holds the chosen option as a string
+ function Hub:Dropdown(page, name, key, options, default, desc)
+ S[key] = default
+ local el = onUi(function()
+ return box(page):dropdown({ name = name, info = desc, items = options, default = default, flag = "SX_" .. key,
+ callback = function(v) remember(key, type(v) == "table" and v[1] or v) end })
+ end)
+ elements[key], kinds[key] = el, "dropdown"
+ return wrap(el, "dropdown")
+ end
+ -- Pick-several dropdown; S[key] holds the chosen options as a list
+ function Hub:MultiDropdown(page, name, key, options, desc)
+ S[key] = {}
+ local el = onUi(function()
+ return box(page):dropdown({ name = name, info = desc, items = options, multi = true, default = {}, flag = "SX_" .. key,
+ callback = function(v) remember(key, type(v) == "table" and table.clone(v) or { v }) end })
+ end)
+ elements[key], kinds[key] = el, "dropdown"
+ return wrap(el, "dropdown")
+ end
+ -- Text field; S[key] holds what's typed
+ function Hub:Textbox(page, name, key, placeholder)
+ S[key] = ""
+ local el = onUi(function()
+ return box(page):textbox({ name = name, placeholder = placeholder, flag = "SX_" .. key, callback = function(v) remember(key, v) end })
+ end)
+ elements[key], kinds[key] = el, "textbox"
+ return wrap(el, "textbox")
+ end
+ function Hub:Button(page, name, callback)
+ return onUi(function() return box(page):button({ name = name, callback = function() task.spawn(callback) end }) end)
+ end
+ function Hub:Paragraph(page, title, text)
+ local el = onUi(function() return box(page):label({ name = title, info = text ~= "" and text or " " }) end)
+ return wrap(el, "paragraph")
+ end
+ -- in place of an option this executor can't run: says what's missing
+ function Hub:Unavailable(page, name, what)
+ return Hub:Paragraph(page, name, "Not available on your executor (it doesn't support " .. what .. ").")
+ end
+ function Hub:Connect(signal, fn) return signal:Connect(fn) end -- the hub lives for the whole session (see Close)
+ function Hub:OnStop(fn) table.insert(onStop, fn) end -- runs when the window is closed with every feature off
+ function Hub:Notify(title, text)
+ -- the library's notes live inside the window, so a hidden window gets Roblox's own instead
+ if gui and gui.Enabled then
+ pcall(onUi, function() Library.notifications:create_notification({ name = title, info = text, lifetime = 5 }) end)
+ else
+ pcall(StarterGui.SetCore, StarterGui, "SendNotification", { Title = title, Text = text, Duration = 5 })
+ end
+ end
+ function Hub:Misc()
+ if not Hub.MiscTab then
+ onUi(function() Window:seperator({ name = "Hub" }) end)
+ Hub.MiscTab, Hub.MiscServer, Hub.MiscProfiles = Hub:Tab("Misc", nil, { "Player", "Server", "Profiles" })
+ end
+ return Hub.MiscTab
+ end
+
+
+ ---------------------------------------------------------------- show / hide / close
+ -- Close turns every feature off and hides the window, but never destroys it (destroying the old Luna window and
+ -- opening a new one in the same session crashed Roblox). RightShift or running the loader again bring it back.
+ function Hub.Show()
+ if gui then gui.Enabled = true end
+ Hub:Notify("SXSPECT", "SXSPECT is open. " .. HIDE_HINT)
+ end
+ function Hub.Stop()
+ restoring = true -- switching everything off here shouldn't overwrite the saved settings
+ for key, el in pairs(elements) do
+ if kinds[key] == "toggle" and S[key] == true then
+ pcall(onUi, function() el.set(false) end)
+ S[key] = false
+ end
+ end
+ restoring = false
+ for _, fn in ipairs(onStop) do pcall(fn) end
+ if gui then gui.Enabled = false end
+ end
+ Hub:Connect(UIS.InputBegan, function(input)
+ if input.KeyCode == Enum.KeyCode.RightShift and not UIS:GetFocusedTextBox() and gui then gui.Enabled = not gui.Enabled end
+ end)
+
+
+ ---------------------------------------------------------------- common features
+ local function character()
+ local char = lp.Character
+ return char, char and char:FindFirstChildOfClass("Humanoid"), char and char:FindFirstChild("HumanoidRootPart")
+ end
+
+
+ Hub:Connect(lp.Idled, function()
+ if S.AntiAfk then
+ VirtualUser:CaptureController()
+ VirtualUser:ClickButton2(Vector2.zero)
+ end
+ end)
+
+
+ -- movement and noclip: applied every frame while on; the game's own values come back when turned off
+ local moveDefaults, noclipParts, flyVel = nil, {}, nil
+ local function stopFly(hum)
+ if not flyVel then return end
+ if flyVel.Attachment0 then flyVel.Attachment0:Destroy() end
+ flyVel:Destroy()
+ flyVel = nil
+ if hum then hum.PlatformStand = false end
+ end
+ local function restore(hum)
+ if moveDefaults and hum then
+ hum.WalkSpeed, hum.JumpPower, hum.UseJumpPower = moveDefaults[1], moveDefaults[2], moveDefaults[3]
+ end
+ moveDefaults = nil
+ for part in pairs(noclipParts) do if part.Parent then part.CanCollide = true end end
+ table.clear(noclipParts)
+ stopFly(hum)
+ end
+
+
+ Hub:Connect(RunService.Stepped, function()
+ local char, hum = character()
+ if not hum then return end
+ if S.Move then
+ moveDefaults = moveDefaults or { hum.WalkSpeed, hum.JumpPower, hum.UseJumpPower }
+ hum.WalkSpeed = S.WalkSpeed
+ hum.UseJumpPower = true
+ hum.JumpPower = S.JumpPower
+ elseif moveDefaults then
+ hum.WalkSpeed, hum.JumpPower, hum.UseJumpPower = moveDefaults[1], moveDefaults[2], moveDefaults[3]
+ moveDefaults = nil
+ end
+ if S.Noclip then
+ for _, part in ipairs(char:GetDescendants()) do
+ if part:IsA("BasePart") and part.CanCollide then
+ noclipParts[part] = true
+ part.CanCollide = false
+ end
+ end
+ elseif next(noclipParts) then
+ for part in pairs(noclipParts) do if part.Parent then part.CanCollide = true end end
+ table.clear(noclipParts)
+ end
+ end)
+
+
+ -- fly: WASD + camera direction, Space up, Left Ctrl down; touch/gamepad use the move stick
+ Hub:Connect(RunService.Heartbeat, function()
+ local _, hum, hrp = character()
+ if not (hum and hrp) then return end
+ if not S.Fly then return stopFly(hum) end
+ if not flyVel or flyVel.Parent ~= hrp then
+ stopFly(hum) -- new character: the old one's mover went with it
+ -- a LinearVelocity holds the speed against gravity, so hovering doesn't sink
+ flyVel = Instance.new("LinearVelocity")
+ flyVel.Attachment0 = Instance.new("Attachment", hrp)
+ flyVel.MaxForce = math.huge
+ flyVel.RelativeTo = Enum.ActuatorRelativeTo.World
+ flyVel.Parent = hrp
+ end
+ hum.PlatformStand = true
+ local cam = workspace.CurrentCamera.CFrame
+ local dir = Vector3.zero
+ if not UIS:GetFocusedTextBox() then
+ if UIS:IsKeyDown(Enum.KeyCode.W) then dir += cam.LookVector end
+ if UIS:IsKeyDown(Enum.KeyCode.S) then dir -= cam.LookVector end
+ if UIS:IsKeyDown(Enum.KeyCode.D) then dir += cam.RightVector end
+ if UIS:IsKeyDown(Enum.KeyCode.A) then dir -= cam.RightVector end
+ if UIS:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.yAxis end
+ if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.yAxis end
+ end
+ if dir.Magnitude == 0 then dir = hum.MoveDirection end
+ flyVel.VectorVelocity = dir.Magnitude > 0 and dir.Unit * S.FlySpeed or Vector3.zero
+ hrp.AssemblyAngularVelocity = Vector3.zero
+ end)
+
+
+ Hub:OnStop(function()
+ S.Move, S.Noclip, S.Fly = false, false, false
+ local _, hum = character()
+ restore(hum)
+ end)
+
+
+ local function rejoin()
+ TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, lp)
+ end
+ -- order: "Desc" (fullest first, the default) or "Asc" (emptiest first); avoid: { [jobId] = true } to skip.
+ -- reload: start the hub again in the new server (queue_on_teleport), from the same site this one came from.
+ -- Returns the server id it went for.
+ local function queueReload()
+ if not Exec.queueOnTeleport then return end
+ local base = env.SXSPECT_BASE or "https://sxspect.com/hub/"
+ pcall(Exec.queueOnTeleport, ("(getgenv and getgenv() or _G).SXSPECT_BASE = %q\nloadstring(game:HttpGet(%q .. \"loader.lua?v=\" .. os.time(), true))()"):format(base, base))
+ end
+ local function serverHop(order, avoid, reload)
+ if reload then queueReload() end
+ local ok, list = pcall(function()
+ return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder="
+ .. (order == "Asc" and "Asc" or "Desc") .. "&limit=100", true)).data
+ end)
+ for _, server in ipairs(ok and list or {}) do
+ if server.id ~= game.JobId and not (avoid and avoid[server.id]) and (server.playing or 0) < (server.maxPlayers or 0) then
+ TeleportService:TeleportToPlaceInstance(game.PlaceId, server.id, lp)
+ return server.id
+ end
+ end
+ Hub:Notify("Server Hop", "No other open server found, letting Roblox pick one.")
+ TeleportService:Teleport(game.PlaceId, lp)
+ end
+ Hub.ServerHop = serverHop
+
+
+ -- Auto rejoin: only after a lost connection. A kick or a ban is the game's decision, so it stays out on purpose.
+ local REJOIN_AFTER = { DisconnectErrors = true, DisconnectTimeout = true, DisconnectConnectionLost = true }
+ function Hub.CanRejoin(code) return typeof(code) == "EnumItem" and REJOIN_AFTER[code.Name] == true end
+ local rejoining = false
+ Hub:Connect(GuiService.ErrorMessageChanged, function()
+ if not S.AutoRejoin or rejoining or not Hub.CanRejoin(GuiService:GetErrorCode()) then return end
+ rejoining = true
+ queueReload()
+ task.spawn(function()
+ for _ = 1, 6 do
+ pcall(TeleportService.Teleport, TeleportService, game.PlaceId, lp)
+ task.wait(10)
+ end
+ rejoining = false
+ end)
+ end)
+
+
+ -- Setting profiles: a copy of everything you've set, one file per profile and game
+ local function profilePath(name) return ("SXSPECT/%s-profile-%s.json"):format(info.file, name) end
+ local function saveProfile(name)
+ if not Exec.files then return Hub:Notify("Profiles", "Your executor can't save files.") end
+ pcall(function()
+ ensureFolder()
+ local copy = table.clone(saved)
+ copy.Profile = nil
+ writefile(profilePath(name), HttpService:JSONEncode(copy))
+ end)
+ Hub:Notify("Profiles", "Saved profile " .. name .. ".")
+ end
+ local function loadProfile(name)
+ local ok, profile = pcall(function() return HttpService:JSONDecode(readfile(profilePath(name))) end)
+ if not ok or type(profile) ~= "table" then return Hub:Notify("Profiles", "Profile " .. name .. " hasn't been saved yet.") end
+ for key, el in pairs(elements) do
+ local value = profile[key]
+ if value == nil and kinds[key] == "toggle" then value = false end -- (never switched on when it was saved)
+ if key ~= "Profile" and value ~= nil and type(value) == type(S[key]) then
+ pcall(onUi, function() el.set(value) end)
+ remember(key, value)
+ end
+ end
+ Hub:Notify("Profiles", "Loaded profile " .. name .. ".")
+ end
+
+
+ ---------------------------------------------------------------- finish: Misc, box heights, then saved settings
+ function Hub:Finish()
+ local Player = Hub:Misc()
+ local Server = Hub.MiscServer
+ local _, hum = character()
+ Player:CreateSection("Character", "left")
+ Hub:Toggle(Player, "Anti-AFK", "AntiAfk", "Stops the 20-minute idle kick")
+ Hub:Toggle(Player, "Custom movement", "Move", "Uses the two sliders below; off gives the game's values back")
+ Hub:Slider(Player, "WalkSpeed", "WalkSpeed", 0, 200, hum and math.floor(hum.WalkSpeed) or 16)
+ Hub:Slider(Player, "Jump power", "JumpPower", 0, 300, 50)
+ Player:CreateSection("Flying", "right")
+ Hub:Toggle(Player, "Fly", "Fly", "WASD and the camera to move, Space up, Left Ctrl down")
+ Hub:Slider(Player, "Fly speed", "FlySpeed", 10, 300, 60)
+ Hub:Toggle(Player, "Noclip", "Noclip", "Walk through walls")
+ Server:CreateSection("Server", "left")
+ Hub:Button(Server, "Rejoin", rejoin)
+ Hub:Paragraph(Server, "Rejoin", "Joins this same server again.")
+ Hub:Button(Server, "Server hop", serverHop)
+ Hub:Paragraph(Server, "Server hop", "Joins a different server of this game.")
+ Hub:Toggle(Server, "Auto rejoin", "AutoRejoin", "Comes back by itself after a lost connection (not after a kick)"
+ .. (Exec.queueOnTeleport and " and starts SXSPECT again" or ". Your executor can't start SXSPECT again by itself: run it once you're back"))
+ Server:CreateSection("SXSPECT", "right")
+ Hub:Button(Server, "Close SXSPECT", Hub.Stop)
+ -- what this executor offers, to send us when something doesn't work on it (phones especially)
+ local CheckInfo
+ Hub:Button(Server, "Executor check", function()
+ local name = identifyexecutor and select(2, pcall(identifyexecutor)) or "unknown"
+ local probe = game:GetService("ReplicatedStorage"):FindFirstChildWhichIsA("ModuleScript", true)
+ if probe then pcall(Exec.require, probe) end
+ local have = {}
+ for _, fn in ipairs({ "request", "queue_on_teleport", "setclipboard", "readfile", "writefile", "fireproximityprompt",
+ "firetouchinterest", "hookmetamethod", "getrenv", "setthreadidentity", "gethui", "getcustomasset", "decompile" }) do
+ have[#have + 1] = fn .. (getfenv()[fn] ~= nil and " yes" or " no")
+ end
+ local report = ("SXSPECT executor check\nExecutor: %s Identity: %s Touch: %s\nGame: %s\nGame modules (require): %s\nGame script: %s\n%s")
+ :format(tostring(name), tostring(getIdentity()), tostring(touchOnly), info.name, Exec.requireWay,
+ Hub.LoadError and ("failed: " .. Hub.LoadError) or "loaded", table.concat(have, ", "))
+ local copied = Exec.clipboard and pcall(Exec.clipboard, report)
+ if CheckInfo then CheckInfo:Set({ Text = report }) end
+ Hub:Notify("Executor check", copied and "Report copied: paste it to us on Discord." or "Your executor can't copy: the report is under the button.")
+ end)
+ CheckInfo = Hub:Paragraph(Server, "Executor check", "Something doesn't work on your executor? Press the button and send us the report.")
+ Hub:Paragraph(Server, "Close SXSPECT", "Turns every feature off and hides the window. " .. (touchOnly and "The SX button" or "RightShift") .. " brings it back.")
+ local Profiles = Hub.MiscProfiles
+ Profiles:CreateSection("Profiles", "left")
+ Hub:Dropdown(Profiles, "Profile", "Profile", { "Farm", "Boss", "Fruits", "Custom" }, "Farm", "Keep different setups and switch between them")
+ if Exec.files then
+ Hub:Button(Profiles, "Save current settings", function() saveProfile(S.Profile) end)
+ Hub:Button(Profiles, "Load this profile", function() loadProfile(S.Profile) end)
+ else
+ Hub:Unavailable(Profiles, "Profiles", "saving files")
+ end
+
+
+ -- boxes in one column share its height by the height of what they hold. A hidden page has no layout yet and a
+ -- status text can grow, so a column is measured again whenever a box's content changes size
+ onUi(function()
+ local function contentOf(section)
+ local scroll = section.raw.items.outline:FindFirstChildWhichIsA("ScrollingFrame", true)
+ return scroll and scroll:FindFirstChildWhichIsA("Frame")
+ end
+ local function held(section)
+ local content = contentOf(section)
+ return math.max(content and content.AbsoluteSize.Y or 0, 40) + 56 -- (56: the box's title bar and padding)
+ end
+ for _, page in ipairs(pages) do
+ for _, column in ipairs(page.columns) do
+ local function fitColumn()
+ local total = 0
+ for _, section in ipairs(column.sections) do total += held(section) end
+ for _, section in ipairs(column.sections) do
+ section.raw.items.outline.Size = UDim2.new(0, 0, held(section) / total, -3)
+ end
+ end
+ fitColumn()
+ for _, section in ipairs(column.sections) do
+ local content = contentOf(section)
+ if content then content:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitColumn) end
+ end
+ end
+ end
+ end)
+
+
+ for key, value in pairs(saved) do
+ local el = elements[key]
+ if el and type(value) == type(S[key]) then
+ pcall(onUi, function() el.set(value) end)
+ S[key] = value -- an option that isn't in a dropdown's list right now still comes back
+ end
+ end
+ restoring = false
+ Hub:Notify("SXSPECT", "Loaded for " .. info.name .. ". " .. HIDE_HINT)
+ end
+
+
+ return Hub
+end
+end)()
+
+----------------------------------------------------------------------------------------------------------------
+-- PART 2: Vox Seas game script (returns function(Hub))
+----------------------------------------------------------------------------------------------------------------
+local buildGame = (function()
+-- SXSPECT: Vox Seas (GameId 7174773198)
+-- PvE only: mobs, grinding quests, bosses, dropped fruits, chests, stat points. Nothing here targets players.
+-- A hit is the same pair of CombatTools messages the game's own click sends: "ActivatedEffects" (the swing) and
+-- "DefaultCombo" (which enemies it hit; the server checks that against your server-side position). It only counts
+-- with a weapon equipped and the enemy loaded near you (its Render attribute is true).
+return function(Hub)
+	local S = Hub.S
+	local require = Hub.Require -- tries plain require, then identity 2, then getrenv().require (Xeno and phones need this)
+	local Players = game:GetService("Players")
+	local RS = game:GetService("ReplicatedStorage")
+	local RunService = game:GetService("RunService")
+	local HttpService = game:GetService("HttpService")
+
+	local lp = Players.LocalPlayer
+
+	-- Some game functions (DataStore:Get, InterestPoint...) strip the calling thread's capabilities and the farm loops
+	-- call them all the time, so anything that needs them (key presses) runs on this worker, started before that
+	local cleanJobs = {}
+	task.spawn(function()
+		while Hub.Alive do
+			local job = table.remove(cleanJobs, 1)
+			if job then job() else task.wait(0.05) end
+		end
+	end)
+	local function onCleanThread(fn)
+		local result
+		table.insert(cleanJobs, function() result = table.pack(pcall(fn)) end)
+		while not result do task.wait() end
+		return table.unpack(result, 1, result.n)
+	end
+	local hasVim, VIM = pcall(game.GetService, game, "VirtualInputManager") -- (some executors don't give access to it)
+	local UIS = game:GetService("UserInputService")
+	-- a key press like a player's (doors, skills); never while you type in chat, or it would land in the chat box
+	local function pressKey(key, hold)
+		if not hasVim or UIS:GetFocusedTextBox() then return false end
+		return (onCleanThread(function()
+			VIM:SendKeyEvent(true, key, false, game)
+			task.wait(hold)
+			VIM:SendKeyEvent(false, key, false, game)
+		end))
+	end
+
+	local Elysium = require(RS:WaitForChild("Elysium"):WaitForChild("Modules"))
+	local RE = RS:WaitForChild("NetworkInstances"):WaitForChild("RemoteEvents")
+	local QuestsInfo = require(RS:WaitForChild("Shared"):WaitForChild("MainModules"):WaitForChild("ProgressUtils"):WaitForChild("QuestsInfo"))
+	local StatUtils = require(RS:WaitForChild("Modules"):WaitForChild("Essentials"):WaitForChild("StatisticsSystem")
+		:WaitForChild("StatisticsSystem Client"):WaitForChild("StatisticsMenu"):WaitForChild("Utils"))
+	local ToolsInfo = require(RS.Shared.MainModules.Tools.ToolsInfo)
+	local NpcAnchors = RS:WaitForChild("NpcAnchors")
+	local Playability = workspace:WaitForChild("Playability")
+	local Enemies = Playability:WaitForChild("Enemys")
+	local Dropped = Playability:WaitForChild("DroppedTools")
+
+	local status = "Idle"
+	local kills, fruitsSeen = 0, 0
+	-- Chapter Farm parks a stuck or too-hard chapter until this time and grinds quests meanwhile
+	local chapterParkedUntil, chapterParkReason, noChapter = 0, "", false
+	local returnPauseUntil = 0 -- the game sent you back to spawn: no farming until then
+	local function grinding() return S.Quest or (S.Chapter and (noChapter or os.clock() < chapterParkedUntil)) end
+	local function parkChapter(reason)
+		chapterParkedUntil, chapterParkReason = os.clock() + 300, reason
+		Hub:Notify("Chapter Farm", reason .. " Doing grinding quests for 5 min, then back to the chapter.")
+	end
+
+	---------------------------------------------------------------- helpers
+	local function data() return Elysium.DataStore:Get(lp) end
+	local function stats() return data().Statistics end
+	local function character()
+		local char = lp.Character
+		return char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+	end
+	-- an item's game info (ToolType, SubType, Rarity, Level, ModifiersInfo...) by name
+	local function itemInfo(name)
+		local ok, found = pcall(ToolsInfo.Get, ToolsInfo, name)
+		return ok and type(found) == "table" and found or nil
+	end
+	local RARITY = { Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5, Mythical = 6, Mythic = 6, Secret = 7 }
+
+	-- One mover owns the character while the farm works: every frame it glides toward `goal` (a CFrame, or a
+	-- function giving one, to follow a moving mob) at S.TweenSpeed in a straight line, with velocity zeroed and
+	-- collisions off, so the character never drops or snags; once there it hovers. No goal: hands off.
+	-- (The server accepts it: your server position just follows.)
+	-- dodgeTo (set by Auto dodge) beats goal while a boss attack is coming, also when nothing else drives you
+	local goal, noclipped, dodgeTo = nil, {}, nil
+	local function restoreCollisions()
+		for part in pairs(noclipped) do if part.Parent then part.CanCollide = true end end
+		table.clear(noclipped)
+	end
+	local function release()
+		goal = nil
+		if not dodgeTo then restoreCollisions() end
+	end
+	Hub:OnStop(function() dodgeTo = nil release() end)
+	Hub:Connect(RunService.Stepped, function()
+		if not (goal or dodgeTo) or not lp.Character then return end
+		for _, part in ipairs(lp.Character:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then noclipped[part] = true part.CanCollide = false end
+		end
+	end)
+	local placed -- where the mover put you last frame
+	Hub:Connect(RunService.Heartbeat, function(dt)
+		local drive = dodgeTo or goal
+		local hrp = drive and character()
+		if not hrp then placed = nil return end
+		-- the game moved you itself (a door, a cutscene, a respawn): let go instead of dragging you back
+		if placed and (hrp.Position - placed).Magnitude > 60 then dodgeTo = nil release() placed = nil return end -- (collisions back on, or you'd fall through the floor)
+		local ok, target = pcall(function() return type(drive) == "function" and drive() or drive end)
+		if not ok or typeof(target) ~= "CFrame" then return end
+		local offset = target.Position - hrp.Position
+		local step = math.max(S.TweenSpeed, dodgeTo and 80 or 10) * dt
+		if offset.Magnitude <= step then
+			hrp.CFrame = target
+		else
+			local at, flat = hrp.Position + offset.Unit * step, Vector3.new(offset.X, 0, offset.Z)
+			hrp.CFrame = flat.Magnitude > 0.1 and CFrame.lookAt(at, at + flat) or CFrame.new(at) * hrp.CFrame.Rotation -- face the way it's going
+		end
+		hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+		placed = hrp.Position
+	end)
+
+	-- Auto dodge: a boss attack comes with a warning the game draws from Telegraphs.Show({ Owner, At, Wires }), each
+	-- wire a Circle / Ring / Box / Line with its Center, Radius / InnerRadius / Width / Length, Direction, and Hit
+	-- (seconds until it lands) + Active (how long it stays). The hook below only reads them; while one is about to
+	-- land where you stand, the mover takes you to the nearest spot outside every zone, and lets go after.
+	local dodges = 0
+	do
+		local Tele = require(RS.Modules.Combat.EnemysSystem["EnemysSystem Client"].Telegraphs)
+		local zones = {}
+		local original = Tele.Show
+		local function hooked(payload)
+			pcall(function()
+				if not S.Dodge or type(payload) ~= "table" or type(payload.Wires) ~= "table" then return end
+				local now = workspace:GetServerTimeNow()
+				local late = math.max(now - (type(payload.At) == "number" and payload.At or now), 0)
+				for _, w in ipairs(payload.Wires) do
+					if type(w) == "table" and typeof(w.Center) == "Vector3" and type(w.Hit) == "number" and type(w.Active) == "number" then
+						local hitAt = os.clock() + w.Hit - late
+						table.insert(zones, { w = w, hitAt = hitAt, endAt = hitAt + math.max(w.Active, 0.1) })
+					end
+				end
+			end)
+			return original(payload)
+		end
+		Tele.Show = hooked
+		Hub:OnStop(function() if Tele.Show == hooked then Tele.Show = original end end)
+
+		local MARGIN = 4
+		local function inside(z, p)
+			local w = z.w
+			local c, dir = w.Center, typeof(w.Direction) == "Vector3" and w.Direction or Vector3.zAxis
+			if math.abs(p.Y - c.Y) > 40 then return false end -- (a warning on the ground doesn't reach far up or down)
+			local flat = Vector3.new(p.X - c.X, 0, p.Z - c.Z)
+			if w.Kind == "Circle" then return flat.Magnitude <= (w.Radius or 0) + MARGIN end
+			if w.Kind == "Ring" then return flat.Magnitude <= (w.Radius or 0) + MARGIN and flat.Magnitude >= math.max((w.InnerRadius or 0) - MARGIN, 0) end
+			local d = Vector3.new(dir.X, 0, dir.Z)
+			d = d.Magnitude > 0.01 and d.Unit or Vector3.zAxis
+			local along, across = flat:Dot(d), math.abs(flat:Dot(Vector3.new(-d.Z, 0, d.X)))
+			local half = (w.Width or 0) / 2 + MARGIN
+			if w.Kind == "Box" then return across <= half and math.abs(along) <= (w.Length or 0) / 2 + MARGIN end
+			if w.Kind == "Line" then return across <= half and along >= -MARGIN and along <= (w.Length or 0) + MARGIN end
+			return false
+		end
+		local function threatened(p, now)
+			for _, z in ipairs(zones) do
+				-- react from 1.2 s before the hit (or right away for a quicker one) until it's over
+				if now >= z.hitAt - 1.2 and now <= z.endAt and inside(z, p) then return true end
+			end
+			return false
+		end
+		local function safeSpot(from, now)
+			for radius = 6, 72, 6 do
+				local best
+				for step = 0, 15 do
+					local a = step / 16 * math.pi * 2
+					local p = from + Vector3.new(math.cos(a) * radius, 0, math.sin(a) * radius)
+					if not threatened(p, now) then best = p break end
+				end
+				if best then return best end
+			end
+			return from + Vector3.new(0, 45, 0) -- nowhere safe around: straight up
+		end
+		Hub:Connect(RunService.Heartbeat, function()
+			if not S.Dodge then if dodgeTo then dodgeTo = nil if not goal then restoreCollisions() end end table.clear(zones) return end
+			local now = os.clock()
+			for i = #zones, 1, -1 do if now > zones[i].endAt then table.remove(zones, i) end end
+			local hrp = character()
+			if not hrp then dodgeTo = nil return end
+			-- where you want to be: the farm's spot if it drives you, else where you stand
+			local want = hrp.Position
+			if goal and not dodgeTo then
+				local ok, target = pcall(function() return type(goal) == "function" and goal() or goal end)
+				if ok and typeof(target) == "CFrame" then want = target.Position end
+			end
+			if dodgeTo then
+				local wantBack = goal and (function() local ok, t = pcall(function() return type(goal) == "function" and goal() or goal end) return ok and typeof(t) == "CFrame" and t.Position end)()
+				if not threatened(wantBack or dodgeTo.Position, now) and not threatened(hrp.Position, now) then
+					dodgeTo = nil -- over: back to the fight, or your own controls
+					if not goal then restoreCollisions() end
+				elseif threatened(dodgeTo.Position, now) then
+					dodgeTo = CFrame.new(safeSpot(hrp.Position, now)) * hrp.CFrame.Rotation -- a new zone covers the spot
+				end
+				return
+			end
+			if threatened(hrp.Position, now) or threatened(want, now) then
+				dodgeTo = CFrame.new(safeSpot(hrp.Position, now)) * hrp.CFrame.Rotation
+				dodges += 1
+			end
+		end)
+	end
+
+	-- fly to `cf` and stay there; stops early (still hovering) when `keepGoing` turns false, or after 1.5x the
+	-- expected flight time (the server pulled you back, say), so a caller can never hang on it
+	-- off a seat for sure: Sit = false alone doesn't let go of a jammed boat's seat
+	-- (the normal way first: cutting the weld leaves Humanoid.SeatPart pointing at the boat, and the game then
+	-- refuses new boats with "Blocked")
+	local function leaveSeat(hum)
+		local seat = hum and hum.SeatPart
+		if not seat or seat.Occupant ~= hum then return end
+		hum.Sit = false
+		hum.Jump = true
+		local t0 = os.clock()
+		repeat task.wait(0.1) until seat.Occupant ~= hum or os.clock() - t0 > 1
+		if seat.Occupant == hum then
+			local weld = seat:FindFirstChild("SeatWeld")
+			if weld then weld:Destroy() end
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			task.wait(0.3)
+		end
+		-- flying off through the boat touched the seat and sat you right back down (stuck in a test), so the seat
+		-- stops noticing you (just here; sail sits you with Seat:Sit, which doesn't need it)
+		seat.CanTouch = false
+	end
+	local function glide(cf, keepGoing)
+		local hrp, hum = character()
+		leaveSeat(hum) -- seated (a boat, a chair): hop off first
+		goal = cf
+		local deadline = os.clock() + 5 + (hrp and (hrp.Position - cf.Position).Magnitude or 0) / math.max(S.TweenSpeed, 10) * 1.5
+		while true do
+			hrp, hum = character()
+			if not hrp or os.clock() > deadline then return false end
+			if goal ~= cf then return false end -- the mover let go (the game moved you): standing here until the deadline helps nobody
+			if hum and hum.SeatPart then leaveSeat(hum) end -- sat on something on the way
+			if (hrp.Position - cf.Position).Magnitude < 1 then return true end
+			if keepGoing and not keepGoing() then return false end
+			task.wait()
+		end
+	end
+
+	-- Where a player would stand by something: on the ground `side` away from it, facing it. Prompts like a chest's
+	-- only show within a few studs, and a big quest zone's middle can be well up in the air.
+	local groundRay = RaycastParams.new()
+	groundRay.FilterType = Enum.RaycastFilterType.Exclude
+	local function standBeside(position, side)
+		groundRay.FilterDescendantsInstances = { lp.Character, workspace.IgnoreList, Playability }
+		local spot = position + (side or Vector3.zero)
+		local hit = workspace:Raycast(spot + Vector3.new(0, 8, 0), Vector3.new(0, -200, 0), groundRay)
+		local hrp, hum = character()
+		local y = hit and hit.Position.Y + (hum and hum.HipHeight or 2) + (hrp and hrp.Size.Y / 2 or 1) or position.Y
+		local at = Vector3.new(spot.X, y, spot.Z)
+		local face = Vector3.new(position.X, y, position.Z)
+		return (face - at).Magnitude > 0.1 and CFrame.lookAt(at, face) or CFrame.new(at)
+	end
+	-- on the ground inside a quest zone when the zone reaches down that far, else its middle
+	local function standIn(part)
+		local ground = standBeside(part.Position)
+		local inside, half = part.CFrame:PointToObjectSpace(ground.Position), part.Size / 2
+		if math.abs(inside.X) <= half.X and math.abs(inside.Y) <= half.Y and math.abs(inside.Z) <= half.Z then return ground end
+		return part.CFrame
+	end
+	local ChestsFolder = workspace:WaitForChild("IgnoreList"):WaitForChild("Int"):WaitForChild("Chests")
+	local Carry = require(RS.Modules.Essentials.InteractionSystem["InteractionSystem Client"]["Chests Client"].Carry)
+
+	---------------------------------------------------------------- boat between islands
+	-- A route over open sea is sailed in your own boat: fly to the first water on the way, throw the boat there
+	-- (the server wants the bottle in hand and a clear water spot within 250 studs), sit in its DriverSeat and
+	-- steer it through the game's own input hook at the boat's normal speed; at the far shore, hop off and fly on.
+	local Nav = RS.Modules.Essentials.NavigationSystem
+	local SEA = require(Nav["NavigationSystem Client"]["SwimSystem Client"].Config).Ocean.DefaultBoneHeight
+	local BoatShared = require(Nav.KinematicBoatSystemShared)
+	local BoatPilot = require(Nav["NavigationSystem Client"]["KinematicBoatSystem Client"])
+	local Boats = Playability:WaitForChild("Boats")
+	local seaRay = RaycastParams.new()
+	seaRay.FilterType = Enum.RaycastFilterType.Exclude
+	seaRay.IgnoreWater = true
+	local function isSea(x, z) -- nothing solid above sea level here (far islands not streamed in yet look like sea too)
+		seaRay.FilterDescendantsInstances = { lp.Character, workspace.IgnoreList, Playability }
+		local hit = workspace:Raycast(Vector3.new(x, SEA + 500, z), Vector3.new(0, -520, 0), seaRay)
+		return not hit or hit.Position.Y < SEA
+	end
+
+	-- "another island" = the straight route crosses 400+ studs of sea; returns where the water starts along it.
+	-- Judged on the surface, so from an interior (they're underground) you rise to the sea and sail too.
+	local function seaStart(from, to)
+		local flat = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+		if flat.Magnitude < 600 then return nil end
+		local dir, first, wet = flat.Unit, nil, 0
+		for d = 0, flat.Magnitude, 40 do
+			local p = from + dir * d
+			if isSea(p.X, p.Z) then wet += 40 first = first or d end
+		end
+		return wet >= 400 and Vector3.new(from.X, 0, from.Z) + dir * first or nil, dir
+	end
+
+	local function myBoat()
+		for _, boat in ipairs(Boats:GetChildren()) do if boat:GetAttribute("OwnerUserId") == lp.UserId then return boat end end
+	end
+	local function bestBoatTool()
+		local best, rank
+		for _, holder in ipairs({ lp:FindFirstChildOfClass("Backpack"), lp.Character }) do
+			for _, tool in ipairs(holder and holder:GetChildren() or {}) do
+				local i = tool:IsA("Tool") and itemInfo(tool.Name)
+				if i and i.ToolType == "Boat" and (RARITY[i.Rarity] or 0) > (rank or -1) then best, rank = tool, RARITY[i.Rarity] or 0 end
+			end
+		end
+		return best
+	end
+	local function spawnBoat(at, dir)
+		local _, hum = character()
+		local tool = bestBoatTool()
+		local model = tool and RS.Assets.Boats:FindFirstChild(tool.Name)
+		if not (hum and model and model.PrimaryPart) then return nil, "no boat" end
+		if tool.Parent ~= lp.Character then hum:EquipTool(tool) task.wait(0.5) end
+		local config = BoatShared.GetConfiguration(model)
+		local baseY = config and config:GetAttribute(BoatShared.Config.BaseHeightAttribute) or model.PrimaryPart.Position.Y
+		-- open water all around the boat's footprint (docks and rocks make the server answer "Blocked")
+		local across = Vector3.new(-dir.Z, 0, dir.X)
+		local function clear(spot)
+			for _, o in ipairs({ Vector3.zero, dir * 22, -dir * 22, across * 12, -across * 12 }) do
+				if not isSea(spot.X + o.X, spot.Z + o.Z) then return false end
+			end
+			return true
+		end
+		local reason, asked = nil, 0
+		for _, distance in ipairs({ 45, 80, 120 }) do -- never right under you: that's "Blocked" too
+			for _, turn in ipairs({ 0, 45, -45, 90, -90, 135, -135, 180 }) do
+				local side = CFrame.Angles(0, math.rad(turn), 0):VectorToWorldSpace(dir)
+				local spot = Vector3.new(at.X, baseY, at.Z) + side * distance
+				if asked < 6 and clear(spot) then
+					for _ = 1, 2 do -- "Busy" means the last request is still going: wait and ask again
+						asked += 1
+						local result = Elysium.Network:SafeInvokeServer(10, "SpawnBoat", "Spawn", tool.Name, CFrame.lookAt(spot, spot + dir))
+						if type(result) == "table" and result.Success then
+							local t0 = os.clock()
+							repeat task.wait(0.2) until myBoat() or os.clock() - t0 > 6
+							return myBoat()
+						end
+						reason = type(result) == "table" and tostring(result.Reason) or "no answer"
+						if reason ~= "Busy" then break end
+						task.wait(2)
+					end
+				end
+			end
+		end
+		return nil, reason or "no clear water"
+	end
+
+	local sailBlockedUntil, sailedAt = 0, 0 -- sailedAt: when the last boat trip ended (chapter step timers start there)
+	local function sail(target, keepGoing)
+		local hrp, hum = character()
+		if not (hrp and hum) or os.clock() < sailBlockedUntil or Carry.IsCarrying then return false end -- with a chest in hand: fly
+		local start, dir = seaStart(hrp.Position, target)
+		if not start then return false end
+		status = "Boat: flying to the water"
+		if not glide(CFrame.new(start.X, SEA + 8, start.Z), keepGoing) then return false end
+		local boat = myBoat()
+		-- a boat that bumped into land is slow (half health crawled at 5 studs/s), so only a healthy one is reused
+		local healthy = boat and (boat:GetAttribute("Health") or 1) >= (boat:GetAttribute("MaxHealth") or 1) * 0.8
+		if not (boat and healthy and (boat:GetPivot().Position - start).Magnitude < 200) then
+			status = "Boat: throwing the bottle"
+			local why
+			boat, why = spawnBoat(start, dir)
+			if not boat then
+				sailBlockedUntil = os.clock() + 120
+				status = "No boat (" .. tostring(why) .. "), flying instead"
+				Hub:Notify("Boat", "Couldn't spawn your boat (" .. tostring(why) .. "), flying instead.")
+				return false
+			end
+		end
+		local seat = boat:FindFirstChild(BoatShared.Config.DriverSeatName, true)
+		if not seat then return false end
+		release() -- the boat moves you now
+		task.wait(1)
+		seat:Sit(hum)
+		local t0 = os.clock()
+		repeat task.wait(0.1) until hum.SeatPart == seat or os.clock() - t0 > 3
+		if hum.SeatPart ~= seat then return false end
+		-- steer: full ahead, turn toward the target (steer +1 turns right)
+		local function steer()
+			local cf = boat:GetPivot()
+			local to = Vector3.new(target.X - cf.X, 0, target.Z - cf.Z)
+			if to.Magnitude < 1 then return 0, 0 end
+			to = to.Unit
+			local side = to:Dot(Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z).Unit)
+			if to:Dot(Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z).Unit) < 0 then return 0.4, side >= 0 and 1 or -1 end
+			return 1, math.clamp(side * 2.5, -1, 1)
+		end
+		BoatPilot.SetInputProvider(function()
+			local ok, throttle, turn = pcall(steer)
+			if ok then return throttle, turn end
+			return 0, 0
+		end)
+		local ok = pcall(function()
+			local best, lastGain = math.huge, os.clock() -- progress is the distance left shrinking (a jammed boat jitters in place)
+			local sailStarted, startLeft = os.clock(), Vector3.new(target.X - boat:GetPivot().X, 0, target.Z - boat:GetPivot().Z).Magnitude
+			local deadline = os.clock() + (target - start).Magnitude / 8 + 60
+			while boat.Parent and hum.SeatPart == seat and (not keepGoing or keepGoing()) and os.clock() < deadline do
+				local cf = boat:GetPivot()
+				local left = Vector3.new(target.X - cf.X, 0, target.Z - cf.Z).Magnitude
+				status = ("Boat: sailing, %d studs to go"):format(left)
+				local ahead = cf.Position + Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z).Unit * 60
+				if left < 150 or not isSea(ahead.X, ahead.Z) then break end -- at the far shore
+				if left < best - 20 then best, lastGain = left, os.clock()
+				elseif os.clock() - lastGain > 6 then break end -- stuck on something: fly from here
+				if os.clock() - sailStarted > 10 and startLeft - left < 100 then break end -- crawling (damaged?): flying is faster
+				task.wait(0.25)
+			end
+		end)
+		BoatPilot.SetInputProvider(nil)
+		leaveSeat(hum)
+		sailedAt = os.clock()
+		return ok
+	end
+
+	-- fly there, by boat when the way crosses the sea
+	local function flyTo(cf, keepGoing)
+		sail(cf.Position, keepGoing) -- does nothing unless the way crosses the sea
+		return glide(cf, keepGoing)
+	end
+
+	local WEAPON_TYPES = { Sword = true, Gun = true, Fruit = true, Style = true }
+	local function weaponNames()
+		local names = {}
+		for _, holder in ipairs({ lp:FindFirstChildOfClass("Backpack"), lp.Character }) do
+			for _, tool in ipairs(holder and holder:GetChildren() or {}) do
+				local i = tool:IsA("Tool") and itemInfo(tool.Name)
+				if tool:IsA("Tool") and (tool.Name == "Combat" or i and WEAPON_TYPES[i.ToolType]) and not table.find(names, tool.Name) then table.insert(names, tool.Name) end
+			end
+		end
+		table.sort(names)
+		return names
+	end
+
+	local function equipWeapon(name)
+		name = name or S.Weapon
+		local hrp, hum = character()
+		local char = lp.Character
+		if not (hrp and hum and char) then return nil end
+		local held = char:FindFirstChildOfClass("Tool")
+		if held and held.Name == name then return held end
+		local tool = lp.Backpack:FindFirstChild(name)
+		if tool then hum:EquipTool(tool) task.wait(0.3) end
+		held = char:FindFirstChildOfClass("Tool")
+		return held and held.Name == name and held or nil
+	end
+
+	local masteryPick, bestOwnedWeapon -- Auto mastery's choice of weapon and the stand-in for a missing one, set in the gear section
+	local combo, shots = 0, 0
+	local function swing(target, tool)
+		local kind = itemInfo(tool.Name)
+		if kind and kind.ToolType == "Gun" then
+			-- a gun's shot: the same message its click sends, aimed at the mob (3 shots, then the game's 1.2 s reload)
+			shots = shots % 3 + 1
+			local okTime, now = pcall(function() return Elysium.TimeSync:Get() end)
+			RE.CombatTools:FireServer("Custom", tool.Name, { Combo = shots, CallTime = okTime and now or workspace:GetServerTimeNow(),
+				DelayTime = 0.2, MouseHit = target.HumanoidRootPart.Position })
+			return shots == 3 and 1.3 or 0.45
+		end
+		combo = combo % 4 + 1
+		local now = workspace:GetServerTimeNow()
+		-- shortcut: the game sends "MaxMasteryActivated" with swords and nothing with Combat; copied as seen, not understood
+		RE.CombatTools:FireServer("ActivatedEffects", { CallTime = now, Action = "Activated", Combo = combo, Class = "Default", DelayTime = 0, ComboType = "Default" },
+			tool.Name ~= "Combat" and "MaxMasteryActivated" or nil)
+		RE.CombatTools:FireServer("DefaultCombo", { CallTime = now, DelayTime = 0.2, Combo = combo, Results = { target } })
+		return combo == 4 and 0.8 or 0.35 -- same rhythm as a player clicking
+	end
+
+	local function alive(enemy)
+		return enemy.Parent ~= nil and enemy:GetAttribute("Dead") == false and enemy:FindFirstChild("HumanoidRootPart") ~= nil
+	end
+
+	-- story mobs ("... History", "Quest2_...") only count for their own story step; other mobs that can't be hurt
+	-- are dropped by the 30 s timeout in fight()
+	local function storyMob(enemy)
+		local name = tostring(enemy:GetAttribute("OriginalName") or enemy.Name)
+		return enemy.Name:find("History") ~= nil or name:find("^Quest") ~= nil
+	end
+
+	-- A mob can glitch far above or under the map, and hovering over it took you along. Healthy mobs stay within about
+	-- 15 studs of the height they spawn at (DeadCFrame); bosses leap around on purpose, so they don't count.
+	local function outOfPlace(enemy)
+		local home, root = enemy:GetAttribute("DeadCFrame"), enemy:FindFirstChild("HumanoidRootPart")
+		return typeof(home) == "Vector3" and root ~= nil and not enemy:GetAttribute("IsBoss") and math.abs(root.Position.Y - home.Y) > 40
+	end
+
+	local skipUntil = {} -- enemy -> os.clock(): a mob that didn't die in time is left alone for a while
+	local function skipped(enemy) return (skipUntil[enemy] or 0) > os.clock() end
+
+	---------------------------------------------------------------- rewards: XP orbs and items drop after a kill
+	local pending = {}
+	Hub:Connect(RE.Rewards.OnClientEvent, function(kind, id, rewardType, pos, pieces)
+		if kind == "Spawn" and typeof(pos) == "Vector3" then
+			pending[id] = { count = type(pieces) == "table" and math.max(#pieces, 1) or 1, pos = pos, at = os.clock() }
+			if rewardType == "Experience" then kills += 1 end -- every kill drops one XP orb (items come on top)
+		end
+	end)
+	local function collectRewards()
+		local hrp = character()
+		for id, reward in pairs(pending) do
+			if os.clock() - reward.at > 60 then
+				pending[id] = nil
+			elseif hrp and (reward.pos - hrp.Position).Magnitude < 150 then
+				for piece = 1, reward.count do RE.Rewards:FireServer("Collect", id, piece) end
+				pending[id] = nil
+			end
+		end
+	end
+
+	---------------------------------------------------------------- quests
+	local function questFor(level)
+		local best, bestMin
+		for name, q in pairs(QuestsInfo) do
+			local args = type(q) == "table" and q.GrindingQuest and q.Arguments or nil
+			if args and not args.IsBoss and (q.MinLevel or 0) <= level and level <= (args.MaxLevel or 0) and (not bestMin or q.MinLevel > bestMin) then
+				best, bestMin = name, q.MinLevel
+			end
+		end
+		return best
+	end
+
+	local function activeGrinding()
+		for name in pairs(data().Quests.Actives or {}) do
+			local q = QuestsInfo[name]
+			if type(q) == "table" and q.GrindingQuest then return name end
+		end
+	end
+
+	-- enemy names the active grinding quest still needs ("Defeat_Werewolf" objectives, progress in Actives[name][1])
+	local function questNeeds(name)
+		local q, progress = QuestsInfo[name], (data().Quests.Actives or {})[name]
+		local need = {}
+		if not (q and progress) then return need end
+		for i, objective in ipairs(q.SubQuests[1].Objectives) do
+			local enemy = tostring(objective.ObjectiveID):match("^Defeat_(.+)$")
+			if enemy and ((progress[1] or {})[i] or 0) < (objective.Goal or 1) then need[enemy] = true end
+		end
+		return need
+	end
+
+	local function takeQuest(keepGoing)
+		local name = questFor(stats().Level)
+		local anchor = name and NpcAnchors:FindFirstChild(QuestsInfo[name].Arguments.Giver)
+		if not anchor then status = "No grinding quest for your level" return end
+		status = "Taking quest: " .. name
+		if flyTo(anchor.Value * CFrame.new(0, 2, -5), keepGoing) then -- the server only accepts it next to the giver
+			RE.Quests:FireServer("AcceptGrinding", name)
+			task.wait(1)
+		end
+	end
+
+	---------------------------------------------------------------- targets
+	local function pickEnemy()
+		local hrp = character()
+		if not hrp then return nil end
+		local level = stats().Level
+		local best, bestScore
+		local function consider(enemy, score)
+			if not bestScore or score < bestScore then best, bestScore = enemy, score end
+		end
+		-- 1) a boss you can handle
+		if S.Boss then
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				local lv = enemy:GetAttribute("Level")
+				-- (story bosses belong to their chapter step; one sat 639 studs under the sea and Auto Boss drowned you)
+				if enemy:IsA("Model") and enemy:GetAttribute("IsBoss") and alive(enemy) and not skipped(enemy) and not storyMob(enemy) and lv and lv <= level + S.BossRange then
+					consider(enemy, (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude)
+				end
+			end
+			if best then return best, "boss" end
+		end
+		-- 2) what the quest still needs, 3) any mob around your level
+		local needs = grinding() and activeGrinding() and questNeeds(activeGrinding()) or {}
+		local questMode = next(needs) ~= nil
+		if not S.Farm and not questMode then return nil end
+		for _, enemy in ipairs(Enemies:GetChildren()) do
+			local lv = enemy:GetAttribute("Level")
+			-- a quest can need just one or two mobs: when all of them are set aside they're still its only targets, so
+			-- they come last instead of leaving you standing there until the skip runs out
+			-- (what the active quest names always counts, also a boss you took that quest for)
+			local named = questMode and needs[enemy:GetAttribute("OriginalName")]
+			if enemy:IsA("Model") and alive(enemy) and not outOfPlace(enemy) and (questMode or not skipped(enemy)) and (named or not enemy:GetAttribute("IsBoss") and not storyMob(enemy)) and lv then
+				local ok = named or (not questMode and lv <= level + 3 and lv >= level - S.LevelRange)
+				-- awake mobs (Render = true) first; a far one may still wake up when we get close
+				if ok then consider(enemy, (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude + (enemy:GetAttribute("Render") and 0 or 5000) + (skipped(enemy) and 50000 or 0)) end
+			end
+		end
+		return best, questMode and (best and best:GetAttribute("IsBoss") and "boss" or "quest") or "farm"
+	end
+
+	---------------------------------------------------------------- auto ability
+	-- Weapon skills (Z/X/C/V/F/G) are pressed like a player presses them; the game checks cooldown, energy and
+	-- mastery itself, and they fire the way you face (the farm faces the mob). Haki is switched on once you own it.
+	local MainModules = require(RS.Shared.MainModules)
+	-- Aim: skills (Air Wave, gun skills...) fly to where the game says the mouse is, PlayerSystem's Call("Mouse"),
+	-- which with the farm hovering over a mob points anywhere. While the hub fights, that answer is the mob's
+	-- position instead (aimAt, set by fight); when you play yourself it stays your real mouse.
+	local aimAt = nil
+	do
+		local PlayerClient = require(RS.Modules.Essentials.PlayerSystem).IsClient
+		local realCall = PlayerClient.Call
+		local function aimedCall(self, name, ...)
+			if name == "Mouse" and goal and aimAt and aimAt.Parent then return CFrame.new(aimAt.Position) end -- (goal: the hub is driving)
+			return realCall(self, name, ...)
+		end
+		PlayerClient.Call = aimedCall
+		Hub:OnStop(function() if PlayerClient.Call == aimedCall then PlayerClient.Call = realCall end end)
+	end
+	local SkillKeys = require(RS.Modules.Combat.AbilitySystem["AbilitySystem Client"]["SkillsSystem Client"].ClientUtils)
+	local skillUsed, hakiToggled = {}, {}
+	local function useAbilities()
+		local char = lp.Character
+		if not char then return end
+		local owned = data().Abilitys or {}
+		for _, haki in ipairs({ "Busoshoku", "Kenbushoku" }) do
+			-- shortcut: "on" is read from the character attribute of the same name, untested (no haki unlocked yet);
+			-- the 15 s gap keeps a wrong reading from flicking it on and off
+			if (owned[haki] or 0) > 0 and not char:GetAttribute(haki) and os.clock() - (hakiToggled[haki] or 0) > 15 then
+				hakiToggled[haki] = os.clock()
+				Elysium.Network:FireServer(haki, "Toggle")
+			end
+		end
+		for _, key in ipairs({ "Z", "X", "C", "V", "F", "G" }) do
+			local ok, skill = pcall(SkillKeys.GetSkill, key)
+			local settings = ok and skill and skill.Settings or {}
+			if skill and os.clock() - (skillUsed[key] or -999) > (settings.Cooldown or 0) + 0.5 then
+				local okUse, usable = pcall(MainModules.SkillUtils.UsageRequeriments, lp, skill)
+				if okUse and usable then
+					skillUsed[key] = os.clock()
+					pressKey(Enum.KeyCode[key], (settings.MinTime or 0) + 0.1)
+					return -- one skill at a time, between swings
+				end
+			end
+		end
+	end
+
+	-- The game's anti-teleport can send you back to spawn in the middle of a fight. Flying straight back only repeats
+	-- it, so every farm stops for 2 minutes and says why.
+	local function farmOn() return S.Farm or S.Quest or S.Boss or S.Chapter or S.Craft or S.BossRooms or S.SeaBeast or S.BossHop or S.Fort or S.Ships or S.Treasure end
+	do
+		local function sentBack()
+			if not farmOn() or os.clock() < returnPauseUntil then return end
+			returnPauseUntil = os.clock() + 120
+			Hub:Notify("Farm paused", "The game sent you back to spawn. Farming stops for 2 minutes.")
+		end
+		local reverts = lp:GetAttribute("AntiTeleportReverts") or 0
+		Hub:Connect(lp:GetAttributeChangedSignal("AntiTeleportReverts"), function()
+			local now = lp:GetAttribute("AntiTeleportReverts") or 0
+			if now > reverts then sentBack() end
+			reverts = now
+		end)
+		-- (on its way to spawn the server parks you far under the map; aimAt: only during a fight, doors do it too)
+		Hub:Connect(lp:GetAttributeChangedSignal("ServerPosition"), function()
+			local at = lp:GetAttribute("ServerPosition")
+			if aimAt and typeof(at) == "Vector3" and at.Y < -500000 then sentBack() end
+		end)
+	end
+
+	-- Boss Board (game 0.5): from level 325 the game itself teleports you to a world boss that's out (Wanted pirates,
+	-- VoidWalker Mordrek...), once every 30 s. For a far boss that beats a long flight over the sea.
+	-- shortcut: written from the Boss Board's script; the test account was under level 325, so no teleport was made yet
+	local boardTeleport
+	do
+		local Spawns = require(RS.Shared.MainModules.Modes.ConditionalSpawnsSettings)
+		local onBoard, lastAt = {}, -1e9
+		for _, name in ipairs(Spawns.GetNames()) do onBoard[name] = true end
+		function boardTeleport(enemy)
+			local rules = Spawns.Teleport or { MinLevel = 325, Cooldown = 30 }
+			local name, hrp = enemy:GetAttribute("OriginalName"), character()
+			if not (hrp and onBoard[name] and stats().Level >= rules.MinLevel and os.clock() - lastAt > rules.Cooldown + 1) then return end
+			local function distance() local now = character() return now and (enemy.HumanoidRootPart.Position - now.Position).Magnitude or math.huge end
+			if distance() < 1500 then return end
+			lastAt = os.clock()
+			status = "Boss Board: teleporting to " .. tostring(name)
+			release()
+			Elysium.Network:FireServer("BossTeleport", name)
+			local t0 = os.clock()
+			repeat task.wait(0.3) until distance() < 500 or os.clock() - t0 > 8 or not enemy.Parent
+		end
+	end
+
+	local function fight(enemy, why)
+		if why == "boss" or why == "seabeast" then pcall(boardTeleport, enemy) end
+		-- Auto mastery trains your weakest weapon, but only in Auto Farm Mobs (chapters and quests keep your Weapon)
+		local weaponName = why == "farm" and S.Mastery and masteryPick and masteryPick() or S.Weapon
+		weaponName = bestOwnedWeapon(weaponName) -- (gone from your inventory: your strongest one fights instead)
+		local tool = equipWeapon(weaponName)
+		if not tool and lp:GetAttribute("InWater") then
+			-- no weapon in the water, and without one this never flew anywhere: get out of it first
+			local hrp = character()
+			if hrp then glide(hrp.CFrame + Vector3.new(0, math.max(SEA + 12 - hrp.Position.Y, 6), 0)) end
+			tool = equipWeapon(weaponName)
+		end
+		if not tool then
+			status = lp:GetAttribute("InWater") and "Can't hold a weapon while swimming"
+				or lp.Backpack:FindFirstChild(weaponName or "") and ("Couldn't take out " .. weaponName .. " right now")
+				or "Pick a weapon you own in Farming > Combat"
+			return
+		end
+		local thrp = enemy.HumanoidRootPart
+		local name = tostring(enemy:GetAttribute("OriginalName") or enemy.Name)
+		if outOfPlace(enemy) then
+			skipUntil[enemy] = os.clock() + 30
+			status = name .. " glitched out of the map, leaving it"
+			return
+		end
+		-- interiors sit far under the map and are only reached through their door: from outside you'd fly under the map
+		local here = character()
+		if here and thrp.Position.Y < -300 and here.Position.Y > -300 then
+			skipUntil[enemy] = os.clock() + 60
+			status = name .. " is inside an interior, can't fly there"
+			return
+		end
+		-- where to hover while hitting (Combat page: Attack from / Attack distance), always facing the mob
+		local function stand()
+			local at, look, d = thrp.Position, thrp.CFrame.LookVector, S.AttackDistance
+			-- a sea beast swims at the surface: hover just over the water (no weapon can be held in it)
+			if why == "seabeast" then
+				local above = Vector3.new(at.X, math.max(at.Y + d, SEA + 12), at.Z)
+				return CFrame.lookAt(above, at, look)
+			end
+			if S.AttackFrom == "Above" then return CFrame.lookAt(at + Vector3.new(0, d, 0), at, look) end
+			if S.AttackFrom == "Below" then return CFrame.lookAt(at - Vector3.new(0, d, 0), at, look) end
+			return CFrame.lookAt(at + look * (S.AttackFrom == "Front" and d or -d), at)
+		end
+		status = ("Flying to %s (L%s, %s)"):format(name, tostring(enemy:GetAttribute("Level")), why)
+		local wanted = function() return farmOn() and alive(enemy) end
+		if not flyTo(stand(), wanted) then return end
+		-- hits only land on an awake mob (Render = true); dormant ones (e.g. werewolves by day) stay asleep up close
+		local waitAwake = os.clock() + 2
+		while not enemy:GetAttribute("Render") and os.clock() < waitAwake do task.wait(0.2) end
+		if not enemy:GetAttribute("Render") then
+			skipUntil[enemy] = os.clock() + 120
+			status = name .. " is asleep, trying another one"
+			return
+		end
+		status = ("Fighting %s (L%s, %s)"):format(name, tostring(enemy:GetAttribute("Level")), why)
+		local before, started = kills, os.clock()
+		local limit = why == "seabeast" and 600 or why == "chapter" and 300 or why == "boss" and 120 or 30
+		local enemyHum = enemy:FindFirstChildOfClass("Humanoid")
+		local startHealth = enemyHum and enemyHum.Health
+		local problem -- why we gave up: you're losing, or it barely takes damage (e.g. a story boss far above you)
+		goal = stand -- follow it while it moves
+		aimAt = thrp -- and skills aim at it
+		local asleepSince
+		while wanted() and kills == before and os.clock() - started < limit do
+			local hrp, hum = character()
+			if not (hrp and hum) then break end
+			-- the mover let go (the game moved you: a door, a respawn), so this spot is gone: the caller flies back
+			if goal ~= stand then break end
+			if outOfPlace(enemy) then
+				skipUntil[enemy] = os.clock() + 30
+				status = name .. " glitched out of the map, leaving it"
+				break
+			end
+			-- a mob that went back to sleep can't be hit: swinging on would stall the farm until the time limit
+			asleepSince = not enemy:GetAttribute("Render") and (asleepSince or os.clock()) or nil
+			if asleepSince and os.clock() - asleepSince > 5 then skipUntil[enemy] = os.clock() + 30 break end
+			-- bosses hit in bursts (a room boss took 166 -> 36 -> dead), so they get an earlier back-off
+			if hum.Health < hum.MaxHealth * (why == "boss" and 0.45 or 0.3) then problem = "low health" break end
+			-- story bosses show 10,000,000 on their Humanoid while their real health bar drops fine, so chapter fights
+			-- don't judge by it
+			-- (a sea beast has 368,000+ health shared by everyone fighting it: 2% in 20 s proves nothing)
+			if why ~= "chapter" and why ~= "seabeast" and enemyHum and os.clock() - started > 20 and startHealth - enemyHum.Health < enemyHum.MaxHealth * 0.02 then problem = "it barely takes damage" break end
+			if S.Ability then pcall(useAbilities) end
+			task.wait(swing(enemy, tool))
+		end
+		aimAt = nil
+		if goal == stand then local hrp = character() goal = hrp and hrp.CFrame end -- hover here instead of chasing a corpse
+		if problem then
+			if problem ~= "low health" then skipUntil[enemy] = os.clock() + 120 end -- after healing, the same one again
+			status = ("Backed off from %s: %s"):format(name, problem)
+			local hrp, hum = character()
+			-- heal out of reach. A boss that loses you heals back up (Jester went 603 -> 2,712), so against bosses stay
+			-- close, just above it, and only climb further if still getting hit
+			local height = (why == "chapter" or why == "boss") and 40 or 150
+			if problem == "low health" and hrp and flyTo(hrp.CFrame + Vector3.new(0, height, 0)) then
+				local healing, lastHp = os.clock(), hum.Health
+				while hum.Health > 0 and hum.Health < hum.MaxHealth * 0.9 and os.clock() - healing < 60 do
+					local now = character()
+					if hum.Health < lastHp - 1 and height < 150 and now then
+						height += 50
+						flyTo(now.CFrame + Vector3.new(0, 50, 0))
+					end
+					lastHp = hum.Health
+					task.wait(0.5)
+				end
+			end
+		elseif kills == before and alive(enemy) and os.clock() - started >= limit then
+			skipUntil[enemy] = os.clock() + 60
+			status = name .. " took too long, trying another one"
+		end
+		collectRewards()
+		return kills > before, problem
+	end
+
+	---------------------------------------------------------------- chapters (story quests, "Chapter II — ...")
+	-- A chapter is a HistoryQuest: steps (SubQuests) done in order, each with objectives like Defeat_<mob>,
+	-- Talk_<npc>, Escort_/Place_/Reach_/Collect_... Fights, NPC dialogues, quest zones (stand in it, press E), cave
+	-- doors and the custom steps in customSteps are handled; anything else is a best effort (prompts, touch). A step
+	-- that doesn't move for 60 s, or a fight you're losing, parks the chapter for 5 min of grinding.
+	local Converse = require(RS.Elysium.Modules:WaitForChild("Extensions"):WaitForChild("Converse"):WaitForChild("Converse Client"))
+	local chapterNoticed = nil
+	local stepTried = {} -- "chapter/step/objective" -> os.clock() of the first try
+
+	-- the story chapter, or with Treasure maps on a treasure map's quest (dig, beat the guards, unearth), which the
+	-- chapter engine plays the same way
+	local function activeChapter()
+		local treasure
+		for name in pairs(data().Quests.Actives or {}) do
+			local q = QuestsInfo[name]
+			if type(q) == "table" and q.HistoryQuest and (S.Chapter or not S.Treasure) then return name, q end
+			if type(q) == "table" and S.Treasure and name:find("^First Sea Treasure Hunt") then treasure = treasure or name end
+		end
+		if treasure then return treasure, QuestsInfo[treasure] end
+	end
+
+	-- first step with an unfinished objective, that objective, and how far along it is. A step can hold many objectives
+	-- open at once, and some only become possible after another one (Golden Dunes 7: the Commercial guards stay hidden
+	-- while other canal work is open), so one that can't be done now is set aside (objectiveBlocked) and the next is
+	-- tried; the 5th result is true when every open objective of the step is set aside
+	local objectiveBlocked = {} -- "chapter/step/index" -> os.clock() it's tried again after
+	local function chapterObjective(name, q)
+		local progress = (data().Quests.Actives or {})[name] or {}
+		for step, sub in ipairs(q.SubQuests) do
+			local first
+			for i, objective in ipairs(sub.Objectives or {}) do
+				local done = (progress[step] or {})[i] or 0
+				if done < (objective.Goal or 1) then
+					if (objectiveBlocked[name .. "/" .. step .. "/" .. i] or 0) <= os.clock() then return step, i, objective, done end
+					first = first or { i, objective, done }
+				end
+			end
+			if first then return step, first[1], first[2], first[3], true end
+		end
+	end
+
+	-- InterestPoint gives an NPC as "Character_<name>", either as a string or as a marker part named that way
+	local function actorFromPoint(point)
+		if typeof(point) == "Instance" then point = point.Name:find("^Character_") and point.Name or nil end
+		return type(point) == "string" and (point:gsub("^Character_", "")) or nil
+	end
+
+	local function actorPosition(actor)
+		for _, candidate in ipairs({ actor, (actor:gsub("%s*%b()$", "")) }) do
+			local anchor = NpcAnchors:FindFirstChild(candidate)
+			if anchor and anchor:IsA("CFrameValue") then return anchor.Value end
+		end
+		for _, model in ipairs(workspace:GetDescendants()) do
+			if model:IsA("Model") and model.Name == actor and model:FindFirstChild("HumanoidRootPart") then return model.HumanoidRootPart.CFrame end
+		end
+	end
+
+	local function converseFor(actor)
+		for name, settings in pairs(Converse.Converses) do
+			local actors = Converse:Resolve(settings.Actors) or {}
+			if type(actors) == "table" and table.find(actors, actor) then return name end
+		end
+	end
+
+	-- story dialogs are linear: the first option picks the right branch for your quest, the last one reports it
+	local drivenTalks = setmetatable({}, { __mode = "k" }) -- dialogues something already answers
+	local function driveDialog(conv)
+		drivenTalks[conv] = true
+		local ended = false
+		conv.Ended:Connect(function() ended = true end)
+		conv:Proceed(1)
+		for _ = 1, 80 do
+			if ended then break end
+			conv:ProcessOption(1)
+			task.wait(0.25)
+		end
+		return ended
+	end
+	local function runDialog(converseName)
+		local conv = Converse:Talk(converseName)
+		return conv ~= nil and driveDialog(conv)
+	end
+	-- Story cutscenes (Solmar Island 2's "listen to the bandits") open their dialogue a few seconds in, when nothing
+	-- waits for it any more, and then the scene waits for it forever. With Chapter Farm on, a dialogue nobody answers
+	-- within 1.5 s is answered here.
+	do
+		local talk = Converse.Talk
+		local function watched(...)
+			local conv = talk(...)
+			if conv then
+				task.delay(1.5, function()
+					if (S.Chapter or S.Treasure) and not drivenTalks[conv] then pcall(driveDialog, conv) end
+				end)
+			end
+			return conv
+		end
+		Converse.Talk = watched
+		Hub:OnStop(function() if Converse.Talk == watched then Converse.Talk = talk end end)
+	end
+
+	local function zonePart(chapterName, objectiveId)
+		local island = chapterName:gsub("%s*%d+$", "")
+		local quests = workspace:FindFirstChild("IgnoreList") and workspace.IgnoreList:FindFirstChild("Data") and workspace.IgnoreList.Data:FindFirstChild("Quests")
+		for _, kind in ipairs({ "Zones", "Waypoints" }) do
+			local folder = quests and quests:FindFirstChild(kind) and quests[kind]:FindFirstChild(island)
+			local part = folder and folder:FindFirstChild(objectiveId, true)
+			if part and part:IsA("BasePart") then return part end
+		end
+	end
+
+	-- Most other steps are "stand in a quest zone, press E". Each zone has a client script that offers the interaction;
+	-- it's usually named after its objective, but not always (Place_Bait lives in Defeat_AncientWerewolf), so the
+	-- scripts' source is searched too (Lynx can decompile).
+	local ZoneScripts = RS.Modules.Addons.QuestHandlers["QuestHandlers Client"]["Zones Client"].Zones
+	local Interaction = require(RS.Modules.Essentials.InteractionSystem).IsClient.Interaction
+	local zoneSources = {}
+	-- `deep`: also search the scripts' source (slow: one decompile per script the first time, and some islands have
+	-- a lot of them), so only when nothing matched by name
+	local function zoneScriptFor(island, id, deep)
+		local folder = ZoneScripts:FindFirstChild(island)
+		if not folder then return nil end
+		if folder:FindFirstChild(id, true) then return id end
+		if not (deep and decompile) then return nil end
+		for _, module in ipairs(folder:GetDescendants()) do
+			if module:IsA("ModuleScript") then
+				if not zoneSources[module] then
+					local ok, src = pcall(decompile, module)
+					zoneSources[module] = ok and type(src) == "string" and src or ""
+				end
+				if zoneSources[module]:find('"' .. id .. '"', 1, true) then return module.Name end
+			end
+		end
+	end
+
+	-- what pressing E does: the interaction's own dialogue if it has one, else its handler; a dialogue that handler
+	-- opens (e.g. a runestone's "Activate / Leave") is caught on the way and answered like the NPC ones
+	-- does `press` and answers the dialogue it opens; some interactions play an animation first (knocking on a door),
+	-- so the dialogue is waited for a moment
+	local function catchDialog(press)
+		local talk, opened = rawget(Converse, "Talk"), nil
+		Converse.Talk = function(...) opened = talk(...) return opened end
+		local result = press()
+		local t0 = os.clock()
+		while not opened and os.clock() - t0 < 2.5 do task.wait(0.1) end
+		Converse.Talk = talk
+		if opened then driveDialog(opened) end
+		return result
+	end
+	local function interact(names)
+		local used = false
+		local contexts = {} -- (a copy: the list changes while a dialogue plays)
+		for context in pairs(Interaction.Contexts) do table.insert(contexts, context) end
+		for _, context in ipairs(contexts) do
+			if not names or names[context] then
+				if Converse.Converses[context] then runDialog(context)
+				else catchDialog(function() pcall(Interaction.Interacted.Fire, Interaction.Interacted, context) end) end
+				used = true
+			end
+		end
+		return used
+	end
+
+	-- a ProximityPrompt's action: the executor's fireproximityprompt, or holding the prompt the way a player does
+	local function firePrompt(prompt)
+		if fireproximityprompt then return pcall(fireproximityprompt, prompt) end
+		return pcall(function()
+			prompt:InputHoldBegin()
+			task.wait(prompt.HoldDuration + 0.05)
+			prompt:InputHoldEnd()
+		end)
+	end
+	local function usePromptsNear(position, radius)
+		local used = false
+		for _, prompt in ipairs(workspace:GetDescendants()) do
+			if prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent then
+				local holder = prompt.Parent
+				local at = holder:IsA("Attachment") and holder.WorldPosition or holder:IsA("BasePart") and holder.Position
+					or holder:IsA("Model") and holder:GetPivot().Position
+				if at and (at - position).Magnitude <= radius then
+					firePrompt(prompt)
+					used = true
+				end
+			end
+		end
+		return used
+	end
+
+	-- Doors into houses and caves (IgnoreList.Int.PrivateAreas.<island>.<area>.Enter|Leave.Entrance): stand on one,
+	-- hold the interaction key as long as the game asks (the real key, like a player; never while you type in chat),
+	-- then wait up to 10 s for the step's point to move off the door, since the game updates it a moment after the
+	-- teleport. Without that wait the farm flew back to the door and went in again, 2-3 times per house.
+	local NPCs = workspace:WaitForChild("IgnoreList"):WaitForChild("Int"):WaitForChild("NPCs")
+	local doorUsed = nil -- { door = part, at = os.clock() }: the door we last went through
+
+	local function holdInteractKey(context)
+		local typing = os.clock()
+		while UIS:GetFocusedTextBox() and os.clock() - typing < 30 do status = "Waiting for you to finish typing in chat" task.wait(0.5) end
+		if UIS:GetFocusedTextBox() then return false end
+		local key = Interaction.CurrentKey
+		key = typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode and key or Enum.KeyCode.E
+		-- E goes to whichever prompt the game puts on top (an NPC's "Talk" beat "Set Spawn" in a test), so only ours
+		-- counts while we press: the interaction system's own whitelist, put back right after
+		local whitelist = Interaction.Whitelist
+		pcall(Interaction.SetWhitelist, { context })
+		local pressed = pressKey(key, (Interaction.Contexts[context] and Interaction.Contexts[context].Hold or 0) + 0.25)
+		task.wait(0.3)
+		pcall(Interaction.SetWhitelist, whitelist)
+		return pressed
+	end
+
+	-- The fallback when the direct trigger didn't move the step: press and hold the real key on a prompt that's
+	-- showing (never without one: E is also Kenbushoku's key), and answer any dialogue it opens like the others
+	local function holdUse(context)
+		if not Interaction.Contexts[context] then return false end
+		return catchDialog(function() return holdInteractKey(context) end)
+	end
+
+	local function goThroughDoor(door, objective, keepGoing)
+		if not flyTo(door.CFrame, keepGoing) then return end
+		local t0 = os.clock()
+		while not Interaction.Contexts["Enter Area"] and os.clock() - t0 < 3 do task.wait(0.2) end
+		if not Interaction.Contexts["Enter Area"] then return end
+		local hrp = character()
+		local from = hrp and hrp.Position
+		local function teleported()
+			local now = character()
+			return now and from and (now.Position - from).Magnitude > 50
+		end
+		local function waitTeleport(seconds)
+			local start = os.clock()
+			while not teleported() and os.clock() - start < seconds do task.wait(0.2) end
+			return teleported()
+		end
+		status = "Holding E at the door"
+		holdInteractKey("Enter Area") -- hovering on the door; the mover lets go by itself if the teleport lands mid-hold
+		release() -- else the mover drags you from the house straight back to this door
+		if not waitTeleport(3) then -- the key didn't take (window lost focus?): the direct way
+			pcall(Interaction.Interacted.Fire, Interaction.Interacted, "Enter Area")
+			if not waitTeleport(3) then return end
+		end
+		local now = character()
+		if now then goal = now.CFrame end -- stay where the door put you
+		doorUsed = { door = door, at = os.clock() }
+		status = "Through the door, waiting for the step to update"
+		local start = os.clock()
+		while os.clock() - start < 10 do
+			local ok, point = pcall(objective.InterestPoint, lp)
+			if ok and point ~= door then return end
+			task.wait(0.25)
+		end
+	end
+
+	-- inside a house whose door the step still points at: go to the step's spot or the NPC in here instead of
+	-- flying back out to the door
+	local function searchInside(chapterName, id, keepGoing)
+		local hrp = character()
+		if not hrp then return false end
+		local part = zonePart(chapterName, id)
+		if part and (part.Position - hrp.Position).Magnitude < 250 then
+			status = "In the house: going to the step's spot"
+			if flyTo(part.CFrame, keepGoing) then task.wait(1) interact({ [id] = true }) end
+			return true
+		end
+		local best, bestDistance, bestConverse
+		for _, model in ipairs(NPCs:GetDescendants()) do
+			local root = model:IsA("Model") and model:FindFirstChildOfClass("Humanoid") and model:FindFirstChild("HumanoidRootPart")
+			local distance = root and (root.Position - hrp.Position).Magnitude
+			if distance and distance < 250 and (not bestDistance or distance < bestDistance) then
+				local converse = converseFor(model.Name)
+				if converse then best, bestDistance, bestConverse = root, distance, converse end
+			end
+		end
+		if not best then return false end
+		status = "In the house: talking to " .. best.Parent.Name
+		if flyTo(best.CFrame * CFrame.new(0, 1, -4), keepGoing) then runDialog(bestConverse) task.wait(1) end
+		return true
+	end
+
+	-- Chapters also have one-off mechanics (~90 "QuestCustoms" handlers: carry, place, deliver...). Ones known so far
+	-- live here; the others fall back to the generic try below and get parked if it doesn't work.
+	local customSteps = {
+		-- Chapter IV (Circus Town 4): a stealth climb. It starts within 25 studs of the port start; searchlights sweep
+		-- the way up and see 15 studs under to 90 studs over their circles (being lit restarts it), and reaching the
+		-- circus zone finishes it. So: start at the port, cross high over the lights, drop in when the spot is dark.
+		Infiltrate_NightCircus = function(chapterName)
+			local route = workspace.IgnoreList.Data.Quests.Waypoints:FindFirstChild("Circus Town")
+			local start = route and route:FindFirstChild("Night Infiltration") and route["Night Infiltration"]:FindFirstChild("Start")
+			local zone = zonePart(chapterName, "Infiltrate_NightCircus")
+			if not (start and zone) then return false end
+			local keepGoing = function() return S.Chapter end
+			if not lp:GetAttribute("NightInfiltrationStarted") then
+				status = "Night infiltration: going to the port start"
+				if flyTo(standBeside(start.Position), keepGoing) then
+					local t0 = os.clock()
+					while not lp:GetAttribute("NightInfiltrationStarted") and os.clock() - t0 < 6 do task.wait(0.3) end
+				end
+				return true
+			end
+			local function lit(position)
+				for _, part in ipairs(workspace:GetDescendants()) do
+					if part.Name == "CirclePart" and part:IsA("BasePart") then
+						local flat = Vector2.new(position.X - part.Position.X, position.Z - part.Position.Z).Magnitude
+						if flat <= part.Size.X / 2 + 6 and position.Y >= part.Position.Y - 15 and position.Y <= part.Position.Y + 90 then return true end
+					end
+				end
+				return false
+			end
+			local high = math.max(start.Position.Y, zone.Position.Y) + 160 -- over every light's reach
+			status = "Night infiltration: crossing over the searchlights"
+			local hrp = character()
+			if hrp and not flyTo(CFrame.new(hrp.Position.X, high, hrp.Position.Z), keepGoing) then return true end
+			if not flyTo(CFrame.new(zone.Position.X, high, zone.Position.Z), keepGoing) then return true end
+			local target = standIn(zone)
+			local t0 = os.clock()
+			while lit(target.Position) and os.clock() - t0 < 20 do status = "Night infiltration: waiting for the light to pass" task.wait(0.3) end
+			status = "Night infiltration: dropping into the circus"
+			flyTo(target, keepGoing)
+			task.wait(2)
+			return true
+		end,
+
+		-- Chapter II (Forbidden Island 2): pick the cured brother up, carry him to the hunter's camp, deliver him
+		Escort_Brother = function(chapterName)
+			local npc = workspace.IgnoreList.Int.NPCs.Quests.History:FindFirstChild("Forbidden Island")
+			npc = npc and npc:FindFirstChild("Infected Brother")
+			local camp = zonePart(chapterName, "Carry_Brother_To_Camp")
+			if not (npc and camp) then return false end
+			local at = npc:GetPivot()
+			if not flyTo(at * CFrame.new(0, 1, -3), function() return S.Chapter end) then return true end
+			Elysium.Network:FireServer("QuestCustoms", "Forbidden Island 2_Carry", "Pickup", at.Position)
+			task.wait(1)
+			if flyTo(camp.CFrame * CFrame.new(0, 3, 0), function() return S.Chapter end) then
+				Elysium.Network:FireServer("QuestCustoms", "Forbidden Island 2_Carry", "Deliver")
+				task.wait(1.5)
+			end
+			return true
+		end,
+
+		-- Frost Island 2: the lighthouse door plays a knock animation before its dialogue opens, too late for interact()
+		-- to answer it, so the dialogue is started directly at the door
+		Talk_LighthouseManDoor_FI = function(chapterName)
+			local door = zonePart(chapterName, "Enter_Lighthouse_FI")
+			if not (door and flyTo(standIn(door), function() return S.Chapter end)) then return false end
+			status = "Knocking on the lighthouse door"
+			runDialog("LighthouseManDoor")
+			task.wait(1)
+			return true
+		end,
+	}
+	customSteps.Return_ToLighthouse_FI = customSteps.Talk_LighthouseManDoor_FI -- (the same door, later in the chapter)
+	-- Frost Island 2 and 3 happen inside the lighthouse, which sits far under the map: every step points at its door.
+	-- The boss waits in a room further down that only the seal at the core takes you to; flying there straight went
+	-- under the map and the game sent you back to spawn.
+	-- shortcut: written from the game's scripts and not played through yet; check it when an account reaches these steps
+	do
+		local places = workspace.IgnoreList.Data.Quests.Destinations["Frost Island"]
+		local keepGoing = function() return S.Chapter end
+		local function near(part, distance) local hrp = character() return hrp ~= nil and (hrp.Position - part.Position).Magnitude < distance end
+		local function waitNear(part, distance, seconds)
+			local t0 = os.clock()
+			while not near(part, distance) and os.clock() - t0 < seconds do task.wait(0.3) end
+			return near(part, distance)
+		end
+		local function enterLighthouse(chapterName)
+			if near(places.Lighthouse_Inside, 200) then return true end
+			local door = zonePart(chapterName, "Enter_Lighthouse_FI")
+			if not (door and flyTo(standIn(door), keepGoing)) then return false end
+			status = "Going into the lighthouse"
+			release()
+			pcall(Interaction.Interacted.Fire, Interaction.Interacted, "Enter_Lighthouse_FI")
+			return waitNear(places.Lighthouse_Inside, 200, 8)
+		end
+		local function talkInside(chapterName)
+			if near(places.WhiteRoom_Inside, 250) then status = "Waiting to leave the boss's room" task.wait(1) return true end
+			local npc = workspace.IgnoreList.Int.NPCs.Quests.History["Frost Island"]:FindFirstChild("Lighthouse Man")
+			if npc and enterLighthouse(chapterName) and flyTo(npc:GetPivot() * CFrame.new(0, 1, -4), keepGoing) then
+				status = "Talking to the Lighthouse Man"
+				runDialog("LighthouseMan")
+				task.wait(1)
+			end
+			return true
+		end
+		local function useCore(chapterName)
+			if near(places.WhiteRoom_Inside, 250) then return false end -- in the boss's room: the normal fight takes over
+			local core = zonePart(chapterName, "Energize_RoyalSeal_FI")
+			if core and enterLighthouse(chapterName) and flyTo(standIn(core), keepGoing) then
+				status = "Touching the seal to the core"
+				release() -- (its animation only plays when you stand there yourself)
+				pcall(Interaction.Interacted.Fire, Interaction.Interacted, "Energize_RoyalSeal_FI")
+				waitNear(places.WhiteRoom_Inside, 250, 10)
+			end
+			return true
+		end
+		for _, id in ipairs({ "Deliver_VitalityElixir_FI", "Talk_LighthouseManSeal_FI", "Talk_LighthouseManForge_FI", "Talk_LighthouseManEnergy_FI",
+			"Obtain_RestoredSeal_FI", "Talk_LighthouseManRestored_FI" }) do
+			customSteps[id] = talkInside
+		end
+		customSteps.Energize_RoyalSeal_FI = useCore
+		customSteps.Defeat_EnergyManifestationHistory = useCore
+	end
+	-- Treasure maps: stand on the map's circle and hold E on "Dig" (the skeletons that come out are a normal Defeat
+	-- step), then dig again to unearth the chest.
+	-- shortcut: written from the game's Treasure Hunt script; the test account had no map, so no dig was played yet
+	do
+		local function dig(questName)
+			local spots = workspace.IgnoreList.Data.Quests:FindFirstChild("Treasure Hunt")
+			local spot = spots and spots:FindFirstChild(questName)
+			if not spot then return false end
+			local at = spot:IsA("BasePart") and spot.Position or spot:GetPivot().Position
+			if not flyTo(standBeside(at), function() return S.Treasure end) then return true end
+			release() -- (dig as a player standing there)
+			local t0 = os.clock()
+			while not Interaction.Contexts["Dig Treasure"] and os.clock() - t0 < 3 do task.wait(0.2) end
+			if Interaction.Contexts["Dig Treasure"] then
+				status = "Digging up the treasure"
+				holdUse("Dig Treasure")
+				task.wait(1)
+			end
+			return true
+		end
+		for i = 1, 20 do
+			customSteps["Dig_FirstSeaTreasureHunt" .. i] = dig
+			customSteps["Unearth_FirstSeaTreasureHunt" .. i] = dig
+		end
+	end
+
+	local chapterProgress
+	local function doChapter()
+		local name, q = activeChapter()
+		if not name then
+			noChapter = true -- (grinds meanwhile instead of standing still)
+			if not S.Chapter then status = "Treasure maps: no map quest right now. The Pawnbroker sells maps" return false end
+			status = "Chapter Farm: no active chapter. A new story starts by talking to its NPC (e.g. a Village Chief)"
+			if chapterNoticed ~= "none" then
+				chapterNoticed = "none"
+				Hub:Notify("Chapter Farm", "No chapter is active. Talk to the next story NPC to start one (Auto Quest keeps grinding meanwhile).")
+			end
+			return false
+		end
+		chapterNoticed = name
+		noChapter = false
+		-- anything finished can open up what was set aside
+		local total = 0
+		for _, stepProgress in pairs((data().Quests.Actives or {})[name] or {}) do
+			for _, count in pairs(type(stepProgress) == "table" and stepProgress or {}) do total += tonumber(count) or 0 end
+		end
+		if chapterProgress ~= name .. "/" .. total then chapterProgress = name .. "/" .. total table.clear(objectiveBlocked) end
+		local step, index, objective, done, allBlocked = chapterObjective(name, q)
+		if not objective then return false end
+		if allBlocked then
+			table.clear(objectiveBlocked)
+			parkChapter(("Nothing left to try in \"%s\" right now."):format(tostring(q.SubTitle or q.Title)))
+			return false
+		end
+		local id = tostring(objective.ObjectiveID)
+		local slot = name .. "/" .. step .. "/" .. index
+		local function setAside(seconds, why)
+			objectiveBlocked[slot] = os.clock() + seconds
+			status = ("%s: %s, trying the next objective"):format(id, why)
+		end
+		local key = slot .. "/" .. done -- any progress starts a fresh timer
+		stepTried[key] = math.max(stepTried[key] or os.clock(), sailedAt) -- a long boat trip isn't being stuck
+		if os.clock() - stepTried[key] > (id:find("^Defeat_") and 180 or 60) then
+			stepTried[key] = nil
+			setAside(240, "no progress")
+			return true
+		end
+		local okPoint, point = pcall(objective.InterestPoint, lp)
+		point = okPoint and point or nil
+		-- true once this objective moved on (some take a while: a barrel's sabotage animation plays before the server is told)
+		local function waitStep(seconds)
+			local started = os.clock()
+			repeat
+				local chapterNow = (data().Quests.Actives or {})[name] -- (gone: it's finished, and the next chapter may have started)
+				local now = chapterNow and chapterNow[step]
+				if not chapterNow or (type(now) == "table" and now[index] or 0) ~= done then return true end
+				task.wait(0.3)
+			until os.clock() - started > seconds
+			return false
+		end
+
+		local mob = id:match("^Defeat_(.+)$")
+		if mob and customSteps[id] and customSteps[id](name) then return true end -- (a boss with its own way in)
+		-- the mobs are inside a house/cave and the step points at its entrance: go in by the door first (flying straight
+		-- at them means through the sea, where you can't hold a weapon). Inside = near that interior's exit.
+		local enter = mob and typeof(point) == "Instance" and point:IsA("BasePart") and point:FindFirstAncestor("PrivateAreas")
+			and point.Parent and point.Parent.Name == "Enter" and point or nil
+		if enter then
+			local leave = enter.Parent.Parent:FindFirstChild("Leave") and enter.Parent.Parent.Leave:FindFirstChild("Entrance")
+			local hrp = character()
+			local inside = hrp and leave and (hrp.Position - leave.Position).Magnitude < 800 and math.abs(hrp.Position.Y - leave.Position.Y) < 80
+			if hrp and not inside then
+				goThroughDoor(enter, objective, function() return S.Chapter or S.Treasure end)
+				return true
+			end
+		end
+		if mob then
+			local hrp = character()
+			if not hrp then task.wait(1) return true end -- respawning
+			local level, best, bestDistance, hidden = stats().Level, nil, nil, false
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				if enemy:IsA("Model") and enemy:GetAttribute("OriginalName") == mob and alive(enemy) then
+					if outOfPlace(enemy) or skipped(enemy) and not enemy:GetAttribute("Render") then hidden = true -- (one that woke up counts again)
+					else
+						local d = (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude + (enemy:GetAttribute("Render") and 0 or 5000)
+						if not bestDistance or d < bestDistance then best, bestDistance = enemy, d end
+					end
+				end
+			end
+			-- they're all there but asleep/hidden (we already went and looked): waiting here can't help
+			if not best and hidden then
+				setAside(120, "its mobs are hidden for now")
+				return true
+			end
+			if best and (best:GetAttribute("Level") or 0) > level + 10 then
+				parkChapter(("%s is level %d, too strong for now."):format(mob, best:GetAttribute("Level")))
+				return false
+			end
+			if best then
+				local _, problem = fight(best, "chapter")
+				-- low health: fight() already backed off and healed, so go again (the step's 3 min stuck timer still applies)
+				if problem and problem ~= "low health" then parkChapter(("%s is too strong for now (%s)."):format(mob, problem)) end
+				return true
+			end
+			-- none loaded: go to where the chapter says they are
+			local part = typeof(point) == "Instance" and point:IsA("BasePart") and point or nil
+			if part then status = "Looking for " .. mob .. " (" .. tostring(q.SubTitle or q.Title) .. ")" flyTo(part.CFrame * CFrame.new(0, 5, 0), function() return S.Chapter or S.Treasure end) task.wait(1) return true end
+			status = "Waiting for " .. mob .. " to respawn"
+			return true
+		end
+
+		local keepGoing = function() return S.Chapter or S.Treasure end
+		status = ("Trying \"%s\" (%s)"):format(id, tostring(q.SubTitle or q.Title))
+		if customSteps[id] and customSteps[id](name) then return true end
+
+		-- talk / report / deliver / return to an NPC: their dialogue picks the branch for your quest
+		local actor = actorFromPoint(point)
+		local where, converse = actor and actorPosition(actor), actor and converseFor(actor)
+		if where and converse then
+			status = "Going to " .. actor .. " (" .. tostring(q.SubTitle or q.Title) .. ")"
+			if flyTo(where * CFrame.new(0, 1, -4), keepGoing) then
+				status = "Talking to " .. actor .. " (" .. tostring(q.SubTitle or q.Title) .. ")"
+				runDialog(converse)
+				if not waitStep(4) and Interaction.Contexts["Dialogue"] then -- E by the NPC: the game opens it its own way
+					status = "Holding E to talk to " .. actor
+					holdUse("Dialogue")
+					waitStep(4)
+				end
+			end
+			return true
+		end
+
+		-- reach / place / collect / open...: stand in the step's zone and use whatever it offers
+		-- some steps point at the zone script's name, as text or as a loose marker part named that way:
+		-- Sabotage_Barrel_1 -> "Barrel_1" (Zones.<island>.Barrels.Barrel_1)
+		local pointName = type(point) == "string" and point or typeof(point) == "Instance" and point.Name or nil
+		local island = (name:gsub("%s*%d+", ""))
+		local zoneScript = zoneScriptFor(island, id) or (pointName and zoneScriptFor(island, pointName))
+		-- the step points at a door (into a house, or out of the one you're in): the door comes first. Houses sit far
+		-- from their island, so heading straight for the step's zone from inside one would mean a boat trip.
+		local door = typeof(point) == "Instance" and point:IsA("BasePart") and point:FindFirstAncestor("PrivateAreas") and point or nil
+		if door then
+			if doorUsed and doorUsed.door == door and os.clock() - doorUsed.at < 60 and searchInside(name, id, keepGoing) then return true end
+			goThroughDoor(door, objective, keepGoing)
+			return true
+		end
+		-- a chest to carry (IgnoreList.Int.Chests.<id>): stand by it on the ground and hold E on "CarryChest" (there's no
+		-- quick way: the pickup only starts while the key is held); then the step points at whoever it goes to
+		local chest = typeof(point) == "Instance" and point:IsDescendantOf(ChestsFolder) and point or nil
+		while chest and chest.Parent ~= ChestsFolder do chest = chest.Parent end
+		if chest and not Carry.IsCarrying then
+			status = "Picking up the chest (" .. tostring(q.SubTitle or q.Title) .. ")"
+			if flyTo(standBeside(chest:GetPivot().Position, Vector3.new(3, 0, 0)), keepGoing) then
+				release() -- stand there like a player while the pickup plays
+				local t0 = os.clock()
+				while not Interaction.Contexts["CarryChest"] and os.clock() - t0 < 3 do task.wait(0.2) end
+				if Interaction.Contexts["CarryChest"] then holdUse("CarryChest") end
+				task.wait(1)
+			end
+			return true
+		end
+		local part = zoneScript and zonePart(name, zoneScript) or zonePart(name, id) or (pointName and zonePart(name, pointName))
+		if not part then
+			-- nothing by name (PlaceBait lives in DefeatAncientWerewolf): search the scripts' source
+			zoneScript = zoneScriptFor(island, id, true) or zoneScript
+			part = zoneScript and zonePart(name, zoneScript)
+		end
+		part = part or (typeof(point) == "Instance" and point:IsA("BasePart") and point or nil)
+		if part and flyTo(standIn(part), keepGoing) then
+			local hrp = character()
+			-- a touch only, never "touchended": that tells the game you left the zone, and the step is then ignored
+			if hrp and firetouchinterest and part:IsDescendantOf(workspace) then firetouchinterest(hrp, part, 0) end
+			local waited = os.clock()
+			while not next(Interaction.Contexts) and os.clock() - waited < 3 do task.wait(0.2) end
+			-- zone scripts notice you on their own
+			local names = { [id] = true }
+			if zoneScript then names[zoneScript] = true end
+			if pointName then names[pointName] = true end
+			if not interact(names) then usePromptsNear(part.Position, 16) end
+			if not waitStep(6) then
+				-- the direct trigger didn't take: hold the real key on the prompt instead
+				for context in pairs(names) do
+					if Interaction.Contexts[context] then
+						status = "Holding E on " .. context
+						holdUse(context)
+						waitStep(6)
+						break
+					end
+				end
+			end
+			task.wait(0.5)
+		elseif where and flyTo(where * CFrame.new(0, 1, -3), keepGoing) then
+			if not interact() then usePromptsNear(where.Position, 14) end
+			task.wait(1)
+		end
+		return true
+	end
+
+	---------------------------------------------------------------- fruits, chests, stats
+	local function droppedFruits()
+		local list = {}
+		for _, tool in ipairs(Dropped:GetChildren()) do
+			if tool:IsA("Tool") and tool.Name:find("Fruit") and tool:FindFirstChild("Handle") then table.insert(list, tool) end
+		end
+		return list
+	end
+	local seenFruit = {}
+	local function fruitWatch()
+		for _, fruit in ipairs(droppedFruits()) do
+			if not seenFruit[fruit] then
+				seenFruit[fruit] = true
+				fruitsSeen += 1
+				if S.FruitNotify then Hub:Notify("Fruit spawned", fruit.Name .. " is on the map" .. (S.FruitGrab and ", going to get it" or "")) end
+			end
+		end
+	end
+	local function grabFruit(fruit, keepGoing)
+		fruit = fruit or droppedFruits()[1]
+		if not fruit then return false end
+		status = "Picking up " .. fruit.Name
+		local handle = fruit.Handle
+		if flyTo(handle.CFrame, function() return (keepGoing or function() return S.FruitGrab end)() and fruit.Parent == Dropped end) then
+			local hrp = character()
+			if hrp and firetouchinterest then
+				firetouchinterest(hrp, handle, 0)
+				firetouchinterest(hrp, handle, 1)
+			end
+			task.wait(0.5)
+		end
+		return true
+	end
+	-- shortcut: no chest has spawned while this was built, so this only tries their prompt; check it when one shows up
+	local function grabChest()
+		local folder = workspace:FindFirstChild("IgnoreList") and workspace.IgnoreList:FindFirstChild("Int") and workspace.IgnoreList.Int:FindFirstChild("Chests")
+		local chest = folder and folder:GetChildren()[1]
+		if not chest then return false end
+		local prompt = chest:FindFirstChildWhichIsA("ProximityPrompt", true)
+		local pos = chest:IsA("Model") and chest:GetPivot() or chest:IsA("BasePart") and chest.CFrame
+		if not (prompt and pos) then return false end
+		status = "Opening a chest"
+		if flyTo(pos * CFrame.new(0, 3, 0), function() return S.Chests and chest.Parent ~= nil end) then
+			firePrompt(prompt)
+			task.wait(1)
+		end
+		return true
+	end
+	-- Auto store fruits: the fruit menu's "Store" stores the fruit in your hand. Storage holds MaxStoredFruits (1 for
+	-- now), so a fruit that's still there afterwards stays in your inventory and you're told once.
+	local fullNoticed = {}
+	local function storeFruits()
+		local _, hum = character()
+		if not hum then return end
+		for _, holder in ipairs({ lp:FindFirstChildOfClass("Backpack"), lp.Character }) do
+			for _, tool in ipairs(holder and holder:GetChildren() or {}) do
+				local i = tool:IsA("Tool") and itemInfo(tool.Name)
+				-- a picked-up fruit is its own item ("KiloFruit", ToolType "DroppedFruit"), not the eaten one ("Kilo")
+				if i and (i.ToolType == "Fruit" or i.ToolType == "DroppedFruit") and not fullNoticed[tool] then
+					if tool.Parent ~= lp.Character then
+						hum:EquipTool(tool)
+						task.wait(0.4)
+					end
+					Elysium.Network:FireServer("ToolsData", "Store")
+					task.wait(1.5)
+					if tool.Parent then
+						fullNoticed[tool] = true
+						Hub:Notify("Fruit storage full", tool.Name .. " stays in your inventory (you can store " .. tostring(data().Tools.MaxStoredFruits or 1) .. ").")
+					else
+						Hub:Notify("Fruit stored", tool.Name .. " is in your fruit storage.")
+					end
+					return
+				end
+			end
+		end
+	end
+
+	-- Fruit sniper: in each server, picks up the fruits you chose that are lying on the map (they show from anywhere
+	-- once you're in), stores them, then hops to the emptiest server you haven't just been to; the hub starts again
+	-- there by itself (Hub.ServerHop's reload) and your saved settings turn the sniper back on.
+	-- (Feature sections live in do-blocks: Luau allows 200 locals per function and this file outgrew that.)
+	local FRUITS, sniping, hopAway = {}, false, nil
+	do
+		for name, i in pairs(ToolsInfo.Infos) do
+			if type(i) == "table" and i.ToolType == "Fruit" then table.insert(FRUITS, name) end
+		end
+		table.sort(FRUITS)
+		local HOPS = "SXSPECT/vox-seas-hops.json"
+		-- servers visited lately, so it doesn't bounce between the same few
+		local function recentServers()
+			local ok, list = pcall(function() return HttpService:JSONDecode(readfile(HOPS)) end)
+			list = ok and type(list) == "table" and list or {}
+			for id, at in pairs(list) do
+				if os.time() - at > 3600 then list[id] = nil end
+			end
+			return list
+		end
+		local function rememberServer(id)
+			local list = recentServers()
+			list[id] = os.time()
+			pcall(function()
+				if makefolder and isfolder and not isfolder("SXSPECT") then makefolder("SXSPECT") end
+				writefile(HOPS, HttpService:JSONEncode(list))
+			end)
+		end
+		-- to the emptiest server not visited in the last hour; the hub starts again there
+		function hopAway()
+			rememberServer(game.JobId)
+			local went = Hub.ServerHop("Asc", recentServers(), true)
+			if went then rememberServer(went) end
+		end
+		local sniperSince, hopAsked = nil, 0
+		local function wantedFruits()
+			local list = {}
+			for _, fruit in ipairs(droppedFruits()) do
+				if table.find(type(S.SnipeFruits) == "table" and S.SnipeFruits or {}, (fruit.Name:gsub("Fruit", ""))) then table.insert(list, fruit) end
+		end
+		return list
+	end
+	local function snipe()
+		if not (type(S.SnipeFruits) == "table" and #S.SnipeFruits > 0) then status = "Fruit sniper: pick the fruits to look for" return end
+		sniperSince = sniperSince or os.clock()
+		rememberServer(game.JobId)
+		local fruit = wantedFruits()[1]
+		if fruit then
+			sniping = true
+			Hub:Notify("Fruit sniper", fruit.Name .. " in this server, going to get it.")
+			grabFruit(fruit, function() return S.FruitSniper end)
+			task.wait(1)
+			storeFruits()
+			sniping = false
+			return
+		end
+		-- nothing here: give the map ~10 s to show its fruits, then hop (again every 20 s if a teleport doesn't happen)
+		if os.clock() - sniperSince < 10 or os.clock() - hopAsked < 20 then
+			status = "Fruit sniper: none of your fruits here, hopping soon"
+			return
+		end
+		if not Hub.ServerHop then status = "Fruit sniper: this hub can't hop servers" return end
+		hopAsked = os.clock()
+		status = "Fruit sniper: hopping to another server"
+		hopAway()
+	end
+	task.spawn(function()
+		while Hub.Alive do
+			if S.FruitSniper then
+				local ok, err = pcall(snipe)
+				if not ok then sniping = false status = "Fruit sniper error: " .. tostring(err) end
+			else
+				sniperSince = nil
+			end
+			task.wait(1)
+		end
+	end)
+	end
+
+	local lastStats = 0
+	local STATS = { "Strength", "Endurance", "Sword", "Gun", "DevilFruit" }
+	local function spendStats()
+		if os.clock() - lastStats < 10 then return end
+		lastStats = os.clock()
+		local points = StatUtils.GetAvailablePoints({})
+		if not (points and points > 0) then return end
+		-- split by the percentage sliders; what rounding leaves over goes to the biggest share
+		local total, plan, given, biggest = 0, {}, 0, nil
+		for _, stat in ipairs(STATS) do total += S["StatPct" .. stat] or 0 end
+		if total <= 0 then return end
+		for _, stat in ipairs(STATS) do
+			local share = S["StatPct" .. stat] or 0
+			if share > 0 then
+				plan[stat] = math.floor(points * share / total)
+				given += plan[stat]
+				if not biggest or share > (S["StatPct" .. biggest] or 0) then biggest = stat end
+			end
+		end
+		plan[biggest] += points - given
+		for stat, n in pairs(plan) do if n <= 0 then plan[stat] = nil end end
+		Elysium.Network:FireServer("StatisticsData", "UpgradeStats", plan)
+		local parts = {}
+		for stat, n in pairs(plan) do table.insert(parts, n .. " " .. stat) end
+		status = "Stat points: " .. table.concat(parts, ", ")
+	end
+
+	---------------------------------------------------------------- equip best gear
+	-- Ranks what you own the way the game counts it: every stat comes from the item's own preset function (with its
+	-- rolls and upgrades). Only the stats your build uses score (Gear build x3, damage x3, health and defense x1),
+	-- and set bonuses (at 3 and 6 pieces) count too, so a set is only broken for something clearly better.
+	-- One equip/unequip per pass; the next pass re-reads the inventory, since indexes shift after each change.
+	local SetBonuses = require(RS.Shared.MainModules.Tools.ToolsInfo.SetBonuses)
+	local BUILD_STAT = { Sword = "SwordIncrease", Strength = "StrengthIncrease", Gun = "GunIncrease", DevilFruit = "DevilFruitIncrease" }
+	local WeaponPick -- the Weapon dropdown, made in the UI section
+	local function presetScore(presets, item, weights)
+		local score = 0
+		for stat, fn in pairs(presets or {}) do
+			local weight = weights[stat]
+			-- gives { Increase = 0.8, Text = "+0.8 Sword" } or { Percent = 100.1, Text = "damage by 0.1%" }: Percent is
+			-- 100 + the bonus, so counting it as is made a +0.1% set bonus outweigh far better pieces
+			local ok, value = pcall(fn, lp, item)
+			if ok and type(value) == "table" then
+				value = value.Increase or (value.Percent and value.Percent - 100) or value.Value
+			end
+			value = ok and value or nil
+			if weight and type(value) == "number" then score += value * weight end
+		end
+		return score
+	end
+
+	local function ownedItems()
+		local d, list = data(), {}
+		for _, kind in ipairs({ "Equiped", "Unequiped" }) do
+			for index, item in ipairs(d.Tools[kind] or {}) do
+				local i = itemInfo(item.Name)
+				if i then table.insert(list, { item = item, info = i, equipped = kind == "Equiped", index = index }) end
+			end
+		end
+		return list
+	end
+
+	-- Auto mastery: the weapon with the lowest mastery among the kinds switched on. One that isn't in your hotbar is
+	-- put there first (that fight still uses your usual weapon)
+	local MASTERY_KINDS = { Sword = "MasterySwords", Style = "MasterySwords", Gun = "MasteryGuns", Fruit = "MasteryFruits" }
+	masteryPick = function()
+		local levels = data().Tools.Mastery or {}
+		local best, low
+		for _, g in ipairs(ownedItems()) do
+			local kind = g.info.ToolType
+			if MASTERY_KINDS[kind] and S[MASTERY_KINDS[kind]] and not (kind == "Fruit" and g.info.SubType == "Dropped") then
+				local level = (levels[g.item.Name] or {}).Level or 0
+				if not low or level < low then best, low = g, level end
+			end
+		end
+		if not best then return nil end
+		if not best.equipped then
+			Elysium.Network:FireServer("ToolsData", "Equip", best.index, best.item.Name)
+			task.wait(1)
+			return nil
+		end
+		return best.item.Name
+	end
+
+	local function bestAccessories(list, level, weights)
+		local bySlot = {}
+		for _, g in ipairs(list) do
+			if g.info.ToolType == "Accessory" and g.info.SubType and (g.info.Level or 0) <= level then
+				g.score = presetScore(g.info.ModifiersInfo and g.info.ModifiersInfo.Presets, g.item, weights)
+				bySlot[g.info.SubType] = bySlot[g.info.SubType] or {}
+				table.insert(bySlot[g.info.SubType], g)
+			end
+		end
+		local function total(pick)
+			local sum, sets = 0, {}
+			for _, g in pairs(pick) do
+				sum += g.score
+				if g.info.Boss then sets[g.info.Boss] = (sets[g.info.Boss] or 0) + 1 end
+			end
+			for boss, count in pairs(sets) do
+				for need, bonus in pairs(SetBonuses.Sets[boss] or {}) do
+					if type(need) == "number" and count >= need then sum += presetScore(bonus.ModifiersInfo and bonus.ModifiersInfo.Presets, nil, weights) end
+				end
+			end
+			return sum
+		end
+		local best, sets = {}, {}
+		for slot, items in pairs(bySlot) do
+			table.sort(items, function(a, b) return a.score > b.score end)
+			best[slot] = items[1]
+			for _, g in ipairs(items) do if g.info.Boss then sets[g.info.Boss] = true end end
+		end
+		-- the best piece per slot, against the same with every piece of one set you own swapped in
+		local bestTotal = total(best)
+		for boss in pairs(sets) do
+			local pick = table.clone(best)
+			for slot, items in pairs(bySlot) do
+				for _, g in ipairs(items) do if g.info.Boss == boss then pick[slot] = g break end end
+			end
+			local t = total(pick)
+			if t > bestTotal then best, bestTotal = pick, t end
+		end
+		return best
+	end
+
+	local function bestOf(list, toolType, score)
+		local best, bestScore
+		for _, g in ipairs(list) do
+			if g.info.ToolType == toolType then
+				local s = score(g)
+				if not bestScore or s > bestScore then best, bestScore = g, s end
+			end
+		end
+		return best
+	end
+
+	local function gearWeights()
+		return { [BUILD_STAT[S.GearBuild] or "SwordIncrease"] = 3, DamagePercent = 3, HealthIncrease = 1, DefenseIncrease = 1 }
+	end
+
+	-- a weapon's M1 damage the way the game builds it: InitialDamage x the sum of its combo hits' DamageMultiplier
+	-- (ClassArguments gets your copy, so upgrades count); rarity, then upgrade level break ties.
+	-- (Its damage preset gives nothing outside a fight, and skills aren't counted: a Legendary can lose on M1 alone.)
+	local function weaponScore(g)
+		local args = g.info.ClassArguments
+		if type(args) == "function" then
+			local ok, made = pcall(args, lp, g.item)
+			args = ok and made or nil
+		end
+		local damage = 0
+		if type(args) == "table" and type(args.InitialDamage) == "number" then
+			local mult = 0
+			for _, hit in ipairs(args.Combos or {}) do mult += type(hit) == "table" and hit.DamageMultiplier or 0 end
+			damage = args.InitialDamage * math.max(mult, 1)
+		end
+		return damage * 1000 + (RARITY[g.info.Rarity] or 0) * 10 + (g.item.Upgrade or 0)
+	end
+
+	-- `wanted` if you still have it, else your hardest-hitting sword or style for this fight. The Weapon setting stays:
+	-- right after a respawn your tools come back one by one.
+	do
+		local warned = {}
+		bestOwnedWeapon = function(wanted)
+			local function held(name) return lp.Backpack:FindFirstChild(name) or lp.Character and lp.Character:FindFirstChild(name) end
+			if wanted and held(wanted) then return wanted end
+			local best, bestScore, stillWorn
+			for _, g in ipairs(ownedItems()) do
+				stillWorn = stillWorn or g.equipped and g.item.Name == wanted
+				if (g.info.ToolType == "Sword" or g.info.ToolType == "Style") and held(g.item.Name) then
+					local score = weaponScore(g)
+					if not bestScore or score > bestScore then best, bestScore = g.item.Name, score end
+				end
+			end
+			best = best or held("Combat") and "Combat" or wanted
+			if best ~= wanted and not stillWorn and not warned[wanted or ""] then
+				warned[wanted or ""] = true
+				Hub:Notify("Weapon", ("%s isn't in your inventory, fighting with %s."):format(tostring(wanted), tostring(best)))
+			end
+			return best
+		end
+	end
+
+	local function gearPass()
+		local list, level = ownedItems(), stats().Level
+		local weights = gearWeights()
+		local wanted = {}
+		for _, g in pairs(bestAccessories(list, level, weights)) do table.insert(wanted, g) end
+		local sword = bestOf(list, "Sword", weaponScore)
+		local gun = bestOf(list, "Gun", weaponScore)
+		local style = bestOf(list, "Style", weaponScore)
+		local boat = bestOf(list, "Boat", function(g) return RARITY[g.info.Rarity] or 0 end)
+		for _, g in ipairs({ sword, gun, style, boat }) do table.insert(wanted, g) end
+		for _, g in ipairs(wanted) do
+			if not g.equipped then
+				-- an accessory slot (and the fighting style) holds one item: take the current one off first
+				for _, other in ipairs(list) do
+					local sameSlot = g.info.ToolType == "Accessory" and other.info.ToolType == "Accessory" and other.info.SubType == g.info.SubType
+						or g.info.ToolType == "Style" and other.info.ToolType == "Style"
+					if other.equipped and sameSlot then
+						status = "Gear: taking off " .. other.item.Name
+						Elysium.Network:FireServer("ToolsData", "Unequip", other.index, other.item.Name)
+						return
+					end
+				end
+				status = "Gear: equipping " .. g.item.Name
+				Elysium.Network:FireServer("ToolsData", "Equip", g.index, g.item.Name)
+				return
+			end
+		end
+		-- fight with the hardest-hitting melee weapon you wear (sword or fighting style), whatever was picked before
+		local melee = sword and style and (weaponScore(style) > weaponScore(sword) and style or sword) or sword or style
+		if melee and S.Weapon ~= melee.item.Name and (lp.Backpack:FindFirstChild(melee.item.Name) or lp.Character and lp.Character:FindFirstChild(melee.item.Name)) then
+			S.Weapon = melee.item.Name
+			if WeaponPick then pcall(WeaponPick.Set, WeaponPick, { Options = weaponNames(), CurrentOption = { melee.item.Name } }) end
+		end
+	end
+	task.spawn(function()
+		while Hub.Alive do
+			if S.AutoGear then
+				local ok, err = pcall(gearPass)
+				if not ok then status = "Gear error: " .. tostring(err) end
+			end
+			task.wait(3)
+		end
+	end)
+
+	---------------------------------------------------------------- level rewards (the Level Milestones menu)
+	-- the menu's own count of milestones you've reached and not claimed, then its "Claim All"
+	task.spawn(function()
+		while Hub.Alive do
+			if S.LevelRewards then
+				pcall(function()
+					local ready = MainModules.LevelMilestonesUtils.CountClaimable(data())
+					if ready <= 0 then return end
+					Elysium.Network:FireServer("LevelMilestones", "ClaimAll")
+					task.wait(2)
+					local got = ready - MainModules.LevelMilestonesUtils.CountClaimable(data())
+					if got > 0 then
+						Hub:Notify("Level rewards", ("Claimed %d level reward%s."):format(got, got == 1 and "" or "s"))
+					else
+						task.wait(50) -- the server said no: don't ask every 10 s
+					end
+				end)
+			end
+			task.wait(10)
+		end
+	end)
+
+	---------------------------------------------------------------- spawn point on the island you're working on
+	-- With Chapter Farm or Auto Quest on: on an island whose spawn isn't yours yet, stop by its checkpoint (one per
+	-- island, named after it, only loaded nearby) and use its "Set Spawn", the same thing E does there, so dying
+	-- doesn't send you back across the sea
+	local spawnTried = {} -- island -> os.clock() of a failed try
+	local function setSpawnHere()
+		local misc = data().Misc or {}
+		local island = misc.LocationPoint
+		local checkpoints = workspace.IgnoreList.Int:FindFirstChild("SpawnCheckpoints")
+		local checkpoint = island and checkpoints and checkpoints:FindFirstChild(island)
+		if not checkpoint or misc.SpawnPoint == island or os.clock() - (spawnTried[island] or -1e9) < 300 then return false end
+		spawnTried[island] = os.clock()
+		status = "Setting your spawn on " .. island
+		if not flyTo(checkpoint:GetPivot() * CFrame.new(0, 3, 0), function() return S.Chapter or S.Quest end) then return true end
+		local t0 = os.clock()
+		while not Interaction.Contexts["Set Spawn"] and os.clock() - t0 < 3 do task.wait(0.2) end
+		local function waitSpawn()
+			local start = os.clock()
+			while (data().Misc or {}).SpawnPoint ~= island and os.clock() - start < 5 do task.wait(0.3) end
+			return (data().Misc or {}).SpawnPoint == island
+		end
+		interact({ ["Set Spawn"] = true })
+		if not waitSpawn() then holdUse("Set Spawn") waitSpawn() end -- the direct way didn't take: hold E on it
+		if (data().Misc or {}).SpawnPoint == island then Hub:Notify("Spawn point", "Spawn set on " .. island .. ".") end
+		return true
+	end
+
+	-- Auto Quest (and a paused chapter's grinding): a worse grinding quest you haven't started is dropped for the best
+	-- one for your level; one you've made progress on is finished first, and the next one taken is the best anyway
+	local lastDrop = 0
+	local function dropWorseQuest()
+		local active, best = activeGrinding(), questFor(stats().Level)
+		if not (active and best and active ~= best) or os.clock() - lastDrop < 30 then return false end
+		if (QuestsInfo[active].MinLevel or 0) >= (QuestsInfo[best].MinLevel or 0) then return false end
+		for _, count in pairs(((data().Quests.Actives or {})[active] or {})[1] or {}) do
+			if count > 0 then return false end
+		end
+		lastDrop = os.clock()
+		Elysium.Network:FireServer("Quests", "Abandon", active)
+		status = ("Dropped %s for %s"):format(active, best)
+		task.wait(1)
+		return true
+	end
+
+	---------------------------------------------------------------- fishing
+	-- The rod casts with a normal click toward where the camera looks, if 35 studs that way is open sea and you
+	-- stand 0.5-45 studs above it. A bite starts the reel bar; it's won by keeping the bar on the fish, which the
+	-- hook below does (the game itself then reports the catch).
+	local fishOnce
+	do
+	local SwimUtils = require(Nav["NavigationSystem Client"]["SwimSystem Client"].Utils)
+	local FishUI = lp:WaitForChild("PlayerGui"):WaitForChild("ScreenGuis"):WaitForChild("MainUI"):WaitForChild("MinigamesHUD"):WaitForChild("Fishing")
+	local FishMark, FishBar = FishUI:FindFirstChild("Fish", true), FishUI:FindFirstChild("Control", true)
+	local ROD = "Fishing Road" -- (sic, the game's name for it)
+	local caught, fishDir = 0, nil
+	Hub:Connect(RunService.RenderStepped, function()
+		if S.Fishing and FishUI.Visible then FishBar.Position = UDim2.new(0.5, 0, math.clamp(FishMark.Position.Y.Scale, 0.18, 0.82), 0) end
+	end)
+	Hub:Connect(RE:WaitForChild("MinigamesService").OnClientEvent, function(kind, payload)
+		local got = kind == "Stop" and type(payload) == "table" and payload.name == "Fishing" and type(payload.data) == "table" and payload.data
+		if got and got.Fish and not got.Cancel then
+			caught += 1
+			status = ("Caught %s (%s). %d this session"):format(tostring(got.Fish), tostring(got.Rarity), caught)
+		end
+	end)
+	local castRay = RaycastParams.new()
+	castRay.FilterType = Enum.RaycastFilterType.Include
+	castRay.IgnoreWater = true
+	-- the rod's own checks for one direction
+	local function canCast(hrp, dir)
+		castRay.FilterDescendantsInstances = { workspace.Map, workspace.Terrain, Boats }
+		local spot = hrp.Position + dir * 35
+		local water = Vector3.new(spot.X, SwimUtils.GetOceanHeight(CFrame.new(spot)), spot.Z)
+		local height = hrp.Position.Y - water.Y
+		if height < 0.5 or height > 45 then return false end
+		return not (workspace:Raycast(hrp.Position + Vector3.new(0, 1.5, 0), dir * 35, castRay)
+			or workspace:Raycast(Vector3.new(water.X, hrp.Position.Y, water.Z), Vector3.new(0, -height, 0), castRay)
+			or workspace:Raycast(water, Vector3.new(0, height + 25, 0), castRay))
+	end
+	function fishOnce()
+		release()
+		local hrp, hum = character()
+		if not hrp then return end
+		if not (lp.Backpack:FindFirstChild(ROD) or lp.Character:FindFirstChild(ROD)) then
+			status = "Auto fishing: you need a Fishing Rod (sold by a Fisherman)"
+			task.wait(2)
+			return
+		end
+		if hum:GetState() == Enum.HumanoidStateType.Swimming then status = "Auto fishing: get out of the water first" task.wait(1) return end
+		if not (fishDir and canCast(hrp, fishDir)) then
+			fishDir = nil
+			for angle = 0, 345, 15 do
+				local dir = Vector3.new(math.cos(math.rad(angle)), 0, math.sin(math.rad(angle)))
+				if canCast(hrp, dir) then fishDir = dir break end
+			end
+		end
+		if not fishDir then status = "Auto fishing: stand at the sea's edge (a dock, pier or shore) with open water around" task.wait(2) return end
+		local rod = equipWeapon(ROD)
+		if not rod then return end
+		status = caught > 0 and status or "Auto fishing: casting"
+		-- the rod aims where the camera looks: point it at the water for the click, then give it back
+		local cam = workspace.CurrentCamera
+		local camType = cam.CameraType
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = CFrame.lookAt(hrp.Position - fishDir * 10 + Vector3.new(0, 4, 0), hrp.Position + fishDir * 30)
+		rod:Activate()
+		task.wait(0.2)
+		cam.CameraType = camType
+		local t = os.clock()
+		while S.Fishing and not FishUI.Visible and os.clock() - t < 9 do task.wait(0.1) end
+		if not FishUI.Visible then fishDir = nil return end -- nothing bit: blocked that way, try another
+		t = os.clock()
+		while FishUI.Visible and os.clock() - t < 25 do task.wait(0.2) end
+		task.wait(3) -- the reel animation and the rod's cooldown
+	end
+	end
+
+	---------------------------------------------------------------- auto craft (the Blacksmith's forge)
+	-- Crafting goes through a Blacksmith: his first dialog option opens the forge for you, then "Craft" asks for
+	-- an item. The game's own ForgeUtils says whether a craft or upgrade would pass (level, recipe learned,
+	-- materials, gold), so nothing is asked that the server would refuse. Each smith only forges items up to his
+	-- ForgeLevel, so the trip is to the nearest one that's high enough. Materials come from mob drops
+	-- (EnemysInfo Rewards.Drops); a grinding mob is found through its quest giver, who stands by its camp.
+	-- (one block: only these names are used further down, the rest stays inside; this file is at Luau's 200-locals limit)
+	local ToolsUtils, EnemiesInfo, KEY_LEVELS, craftNote, have, PICKERS, craftable, keyBosses, betterGear, craftTargets, nextCraft, craftReady, farmMaterials
+	do
+	local ForgeUtils = require(RS.Shared.MainModules.Tools.ForgeUtils)
+	ToolsUtils = require(RS.Shared.MainModules.Tools.ToolsUtils)
+	EnemiesInfo = require(RS.Shared.MainModules.EnemysUtils.EnemysInfo)
+	local ForgeMenu = require(RS.Modules.Addons.ForgeSystem["ForgeSystem Client"].ForgeMenu)
+	local Shops = NPCs:WaitForChild("Shops")
+	KEY_LEVELS = { "Normal", "Medium", "Hard", "Insane", "Nightmare" }
+	craftNote = "Off"
+	local forgeOpen, craftResult = nil, nil
+	Hub:Connect(RE:WaitForChild("ForgeSystem").OnClientEvent, function(kind, value)
+		if kind == "Open" then forgeOpen = value elseif kind == "Close" then forgeOpen = nil elseif kind == "CraftResult" or kind == "UpgradeResult" then craftResult = value end
+	end)
+
+	function have(name) return ToolsUtils.GetInventoryAmount(lp, name) end
+	local function recipeOf(name) local i = itemInfo(name) return i and i.Recipe end
+	-- the forge's items for one picker (the UI's dropdowns don't scroll, so the list is split up): by level, then name
+	PICKERS = { "Hat", "Amulet", "Ring", "Cape", "Boots", "Belt", "Weapons", "Materials" }
+	function craftable(picker)
+		local list = {}
+		for name, i in pairs(ToolsInfo.Infos) do
+			local kind = type(i) == "table" and i.Recipe and (i.ToolType == "Accessory" and i.SubType
+				or (i.ToolType == "Sword" or i.ToolType == "Gun") and "Weapons" or i.SubType == "Material" and "Materials")
+			if kind == picker then table.insert(list, { name = name, level = i.Level or 0 }) end
+		end
+		table.sort(list, function(a, b) return a.level == b.level and a.name < b.name or a.level < b.level end)
+		for i, item in ipairs(list) do list[i] = item.name end
+		return list
+	end
+	function keyBosses()
+		local bosses = {}
+		for name, i in pairs(ToolsInfo.Infos) do
+			local boss = type(i) == "table" and i.Recipe and name:match("^(.+) Normal Key")
+			if boss then table.insert(bosses, boss) end
+		end
+		table.sort(bosses)
+		return bosses
+	end
+
+	-- crafted gear that beats what you own in its slot, for your Gear build (set bonuses aren't counted here; Equip
+	-- best gear decides what to wear after)
+	local gearChecked, gearFound = -1e9, {}
+	-- (it scores every item in the game and is asked several times a second)
+	function betterGear()
+		if os.clock() - gearChecked < 5 then return gearFound end
+		gearChecked = os.clock()
+		local level, weights = stats().Level, gearWeights()
+		local current, sword = {}, 0
+		for _, g in ipairs(ownedItems()) do
+			if g.info.ToolType == "Accessory" and g.info.SubType then
+				local s = presetScore(g.info.ModifiersInfo and g.info.ModifiersInfo.Presets, g.item, weights)
+				if s > (current[g.info.SubType] or 0) then current[g.info.SubType] = s end
+			elseif g.info.ToolType == "Sword" then
+				sword = math.max(sword, RARITY[g.info.Rarity] or 0)
+			end
+		end
+		local pick = {}
+		for name, i in pairs(ToolsInfo.Infos) do
+			if type(i) == "table" and i.Recipe and (i.Level or 0) <= level and ToolsUtils.GetOwnedAmount(lp, name) == 0 and (not ForgeUtils.GetRecipeItem(i.Recipe) or ForgeUtils.IsRecipeLearned(lp, name)) then
+				local slot, score
+				if i.ToolType == "Accessory" and i.SubType then
+					slot, score = i.SubType, presetScore(i.ModifiersInfo and i.ModifiersInfo.Presets, nil, weights)
+					if score <= (current[slot] or 0) * 1.05 then slot = nil end
+				elseif i.ToolType == "Sword" and (RARITY[i.Rarity] or 0) > sword then
+					slot, score = "Sword", RARITY[i.Rarity]
+				end
+				if slot and (not pick[slot] or score > pick[slot].score) then pick[slot] = { name = name, score = score } end
+			end
+		end
+		local names = {}
+		for _, p in pairs(pick) do table.insert(names, p.name) end
+		table.sort(names)
+		gearFound = names
+		return names
+	end
+
+	-- what to make, in order: your list, then better gear, then keys. `farm`: worth farming its materials for
+	-- (keys only when you picked them: there are dozens, and they'd keep the farm busy forever)
+	function craftTargets()
+		local list, seen = {}, {}
+		local function add(name, farm)
+			if not seen[name] and recipeOf(name) then
+				seen[name] = true
+				table.insert(list, { name = name, farm = farm })
+			end
+		end
+		for _, picker in ipairs(PICKERS) do
+			for _, name in ipairs(type(S["Craft" .. picker]) == "table" and S["Craft" .. picker] or {}) do
+				add(name, true)
+			end
+		end
+		for _, boss in ipairs(type(S.CraftKeyBosses) == "table" and S.CraftKeyBosses or {}) do
+			add(("%s %s Key"):format(boss, S.KeyLevel), true)
+		end
+		if S.CraftGear then
+			for _, name in ipairs(betterGear()) do add(name, true) end
+		end
+		if S.CraftKeys then
+			for _, boss in ipairs(keyBosses()) do add(("%s %s Key"):format(boss, S.KeyLevel), false) end
+		end
+		return list
+	end
+
+	-- the raw materials still missing for `times` crafts of `name` (in-between materials like Iron Rivets are
+	-- broken down into what they're made of)
+	local function shortfalls(name, times, out, depth)
+		for mat, amount in pairs(recipeOf(name).Materials or {}) do
+			if not ForgeUtils.IsRecipeMaterial(mat) then
+				local short = amount * times - have(mat)
+				local sub = short > 0 and recipeOf(mat)
+				if sub and depth < 3 then
+					shortfalls(mat, math.ceil(short / (sub.Amount or 1)), out, depth + 1)
+				elseif short > 0 then
+					out[mat] = (out[mat] or 0) + short
+				end
+			end
+		end
+		return out
+	end
+
+	-- the next craft that would go through for `name`: itself, or an in-between material it's short of
+	function nextCraft(name, times, depth)
+		local ok, why = ForgeUtils.ValidateCraft(lp, name, times, nil)
+		if ok then return name, times end
+		if why ~= "MissingMaterials" or depth >= 3 then return nil, why end
+		for mat, amount in pairs(recipeOf(name).Materials or {}) do
+			local sub = recipeOf(mat)
+			local short = amount * times - have(mat)
+			if sub and short > 0 and not ForgeUtils.IsRecipeMaterial(mat) then
+				local found, n = nextCraft(mat, math.min(math.ceil(short / (sub.Amount or 1)), ForgeUtils.MaxCraftAmount), depth + 1)
+				if found then return found, n end
+			end
+		end
+		return nil, why
+	end
+
+	-- go to the nearest smith whose forge handles `level` and open it
+	local function openForge(level)
+		local hrp = character()
+		if not hrp then return false end
+		local smith, best
+		for _, model in ipairs(Shops:GetDescendants()) do
+			local forge = model:IsA("Model") and model:GetAttribute("ForgeLevel")
+			if type(forge) == "number" and forge >= level then
+				local d = (model:GetPivot().Position - hrp.Position).Magnitude
+				if not best or d < best then smith, best = model, d end
+			end
+		end
+		if not smith then return false, "No Blacksmith forges level " .. level .. " items" end
+		if best > 12 then
+			status = "Auto craft: going to " .. smith.Name
+			if not flyTo(smith:GetPivot() * CFrame.new(0, 0, -5), function() return S.Craft end) then return false end
+		end
+		forgeOpen = nil
+		local conv = Converse:Talk("Blacksmith")
+		if conv then
+			pcall(conv.Proceed, conv, 1) -- his greeting page, then "Show me what you can forge"
+			task.wait(0.6)
+			pcall(conv.ProcessOption, conv, 1)
+		end
+		local t = os.clock()
+		while not forgeOpen and os.clock() - t < 5 do task.wait(0.2) end
+		return forgeOpen ~= nil
+	end
+	local function closeForge()
+		pcall(ForgeMenu.Close)
+		if forgeOpen then
+			Elysium.Network:FireServer("ForgeSystem", "Close")
+			forgeOpen = nil
+		end
+	end
+	local function askForge(...)
+		craftResult = nil
+		Elysium.Network:FireServer("ForgeSystem", ...)
+		local t = os.clock()
+		while craftResult == nil and os.clock() - t < 5 do task.wait(0.2) end
+		return craftResult
+	end
+	-- gear you wear that the forge can upgrade right now (it takes Forge Embers and gold)
+	local function nextUpgrade()
+		for index, item in ipairs(data().Tools.Equiped or {}) do
+			local i = itemInfo(item.Name)
+			if i and ToolsUtils.CanUpgrade(i) and ForgeUtils.ValidateUpgrade(lp, "Equiped", index, item.Name, item.Upgrade or 0, nil) then
+				return index, item
+			end
+		end
+	end
+	local failedUntil = {} -- item -> os.clock(): a craft the server turned down isn't tried again for a while
+	local forgeVisited = -1e9
+	-- crafts/upgrades that can go through now; true while it's busy with one
+	function craftReady()
+		if os.clock() - forgeVisited < 20 then return false end
+		-- (one trip handles everything that's ready)
+		local jobs = {}
+		for _, target in ipairs(craftTargets()) do
+			local name, times = nextCraft(target.name, 1, 0)
+			if name and (failedUntil[name] or 0) < os.clock() then
+				table.insert(jobs, { name = name, times = times, level = itemInfo(name).Level or 0 })
+			end
+		end
+		local upgradeIndex = S.CraftUpgrade and nextUpgrade()
+		if #jobs == 0 and not upgradeIndex then return false end
+		local level = 0
+		for _, job in ipairs(jobs) do level = math.max(level, job.level) end
+		forgeVisited = os.clock()
+		local opened, why = openForge(level)
+		if not opened then
+			craftNote = why or "The Blacksmith didn't open his forge"
+			return false
+		end
+		craftNote = "At the forge"
+		for _, job in ipairs(jobs) do
+			-- (an earlier job may have used the materials this one counted on)
+			if ForgeUtils.ValidateCraft(lp, job.name, job.times, nil) then
+				status = ("Auto craft: forging %s x%d"):format(job.name, job.times)
+				if askForge("Craft", job.name, job.times) then
+					Hub:Notify("Auto craft", ("Forged %s%s."):format(job.name, job.times > 1 and " x" .. job.times or ""))
+				else
+					failedUntil[job.name] = os.clock() + 120
+				end
+			end
+		end
+		while S.CraftUpgrade do
+			local index, item = nextUpgrade()
+			if not index then break end
+			status = ("Auto craft: upgrading %s (+%d)"):format(item.Name, (item.Upgrade or 0) + 1)
+			local result = askForge("Upgrade", "Equiped", index, item.Name, item.Upgrade or 0, nil)
+			if not result then break end -- refused (or no answer): the next visit tries again
+			task.wait(0.5)
+		end
+		closeForge()
+		return true
+	end
+
+	-- where each material drops: grinding mobs (found through their quest giver) and bosses
+	local dropSources
+	local function sourcesOf(mat)
+		if not dropSources then
+			dropSources = {}
+			local giverOf = {}
+			for _, q in pairs(QuestsInfo) do
+				if type(q) == "table" and q.GrindingQuest and q.Arguments and q.SubQuests and q.SubQuests[1] then
+					for _, objective in ipairs(q.SubQuests[1].Objectives or {}) do
+						local enemy = tostring(objective.ObjectiveID):match("Defeat(.+)")
+						local anchor = enemy and NpcAnchors:FindFirstChild(tostring(q.Arguments.Giver))
+						if anchor then giverOf[enemy] = anchor.Value end
+					end
+				end
+			end
+			for enemy, e in pairs(EnemiesInfo) do
+				local drops = type(e) == "table" and e.Rewards and e.Rewards.Drops
+				for name, drop in pairs(type(drops) == "table" and drops or {}) do
+					dropSources[name] = dropSources[name] or {}
+					table.insert(dropSources[name], { enemy = enemy, at = giverOf[enemy], level = e.EnemyArguments and e.EnemyArguments.Level or 0,
+						boss = e.EnemyArguments and e.EnemyArguments.Type == "Boss", chance = tonumber(tostring(drop.Chance):match("[%d%.]+")) or 0 })
+				end
+			end
+		end
+		return dropSources[mat] or {}
+	end
+
+	-- farm the mob that drops what the first wanted item is short of
+	local campResting, campIdle = {}, nil -- enemy -> os.clock() it's left alone until; when we got to an empty camp
+	function farmMaterials()
+		local level, here = stats().Level, character()
+		for _, target in ipairs(craftTargets()) do
+			local _, why = nextCraft(target.name, 1, 0)
+			if target.farm and why == "MissingMaterials" then
+				local best, bestMat, bossOnly, bestCost
+				for mat in pairs(shortfalls(target.name, 1, {}, 0)) do
+					local farmable, boss = false, nil
+					for _, src in ipairs(sourcesOf(mat)) do
+						if src.at and not src.boss and src.level <= level + 3 and (campResting[src.enemy] or 0) < os.clock() then
+							farmable = true
+							-- a nearby camp with a fair drop chance beats a better chance across the map (one trip was 16k studs)
+							local cost = ((here and (src.at.Position - here.Position).Magnitude or 0) + 1000) / math.max(src.chance, 0.1)
+							if not best or cost < bestCost then best, bestMat, bestCost = src, mat, cost end
+						end
+						if src.boss then boss = src.enemy end
+					end
+					if not farmable then bossOnly = bossOnly or (boss and (mat .. " only drops from " .. boss) or (mat .. " doesn't drop from any mob you can farm right now")) end
+				end
+				if best then
+					craftNote = ("For %s: farming %s for %s (have %d)"):format(target.name, best.enemy, bestMat, have(bestMat))
+					local hrp = character()
+					local mob, close
+					for _, enemy in ipairs(Enemies:GetChildren()) do
+						if enemy:IsA("Model") and enemy:GetAttribute("OriginalName") == best.enemy and alive(enemy) and not skipped(enemy) and hrp then
+							local d = (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude + (enemy:GetAttribute("Render") and 0 or 5000)
+							if not close or d < close then mob, close = enemy, d end
+						end
+					end
+					if mob then campIdle = nil fight(mob, "materials") return true end
+					if hrp and (hrp.Position - best.at.Position).Magnitude > 150 then
+						status = ("Auto craft: going to the %s camp"):format(best.enemy)
+						campIdle = nil
+						flyTo(best.at * CFrame.new(0, 10, 0), function() return S.Craft end)
+						return true
+					end
+					-- at the camp with nothing to fight: asleep (some mobs only wake at night) or not respawned yet.
+					-- After a minute, another mob that drops it gets a turn for 10 min
+					campIdle = campIdle or os.clock()
+					status = ("Auto craft: no %s awake here, waiting (%d s)"):format(best.enemy, os.clock() - campIdle)
+					if os.clock() - campIdle > 60 then campResting[best.enemy], campIdle = os.clock() + 600, nil end
+					task.wait(1)
+					return true
+				end
+				craftNote = ("For %s: %s"):format(target.name, bossOnly or "nothing to farm")
+			end
+		end
+		return false
+	end
+	end
+
+	---------------------------------------------------------------- auto boss rooms
+	-- Each boss has a Room Keeper; next to him (50 studs) the server makes a room ("CreateRoom": boss, difficulty,
+	-- access, max players, payment) and "StartRoom" takes you to an arena. Payment is that boss's key for the
+	-- difficulty ("<boss> Normal Key") or the free entry (once a day from level 100). The server keeps you posted
+	-- with "Fight" messages (Alive, Ended, Boss) on the BossRooms channel.
+	local ROOM_BOSSES, roomNote, freeEntryLeft, roomStep = {}, "Off", nil, nil
+	do
+	local RoomRules = require(RS.Shared.MainModules.Modes.BossRoomsSettings)
+	for boss in pairs(RoomRules.Rooms) do table.insert(ROOM_BOSSES, boss) end
+	table.sort(ROOM_BOSSES)
+	local roomFight = nil
+	local roomRefused = {} -- "boss|difficulty|payment" -> os.clock() it's tried again after
+	Hub:Connect(RE:WaitForChild("BossRooms").OnClientEvent, function(kind, payload)
+		if kind == "Fight" then roomFight = type(payload) == "table" and payload or nil end
+	end)
+	local function roomInvoke(...) return Elysium.Network:SafeInvokeServer(5, "BossRooms", ...) end
+	local function inRoomFight() return roomFight and not roomFight.Ended and table.find(roomFight.Alive or {}, lp.UserId) ~= nil end
+	function freeEntryLeft()
+		return stats().Level >= RoomRules.FreeEntry.UnlockLevel
+			and not RoomRules.WasFreeEntryUsedToday(MainModules.Registry:Get(nil, RoomRules.FreeEntry.RegistryKey))
+	end
+
+	-- the next room to open: your bosses in order, the highest difficulty your level allows, free entry first
+	local function nextRoom()
+		local level = stats().Level
+		for _, boss in ipairs(type(S.RoomBosses) == "table" and S.RoomBosses or {}) do
+			for i = #RoomRules.Difficulties, 1, -1 do
+				local diff = RoomRules.Difficulties[i]
+				if level >= diff.Level then
+					for _, payment in ipairs({ "Free", "Key" }) do
+						local usable = payment == "Free" and freeEntryLeft() or payment == "Key" and have(("%s %s Key"):format(boss, diff.Name)) > 0
+						if usable and (roomRefused[boss .. "|" .. diff.Name .. "|" .. payment] or 0) < os.clock() then return boss, diff.Name, payment end
+					end
+				end
+			end
+		end
+	end
+
+	function roomStep()
+		if inRoomFight() then
+			if roomFight.StartsAt and roomFight.StartsAt > workspace:GetServerTimeNow() then
+				status = ("Boss room: %s starts in %d s"):format(tostring(roomFight.Boss), roomFight.StartsAt - workspace:GetServerTimeNow())
+				task.wait(0.5)
+				return true
+			end
+			local hrp = character()
+			local boss, close
+			-- only the room's own boss (a world boss next to the keeper got picked once, just before the teleport)
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				local name = tostring(enemy:GetAttribute("OriginalName") or enemy.Name)
+				if enemy:IsA("Model") and alive(enemy) and hrp and name:find(tostring(roomFight.Boss), 1, true) then
+					local d = (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude
+					if d < 1500 and (not close or d < close) then boss, close = enemy, d end
+				end
+			end
+			if boss then fight(boss, "boss") else status = "Boss room: waiting for " .. tostring(roomFight.Boss) task.wait(0.5) end
+			return true
+		end
+		if roomFight and table.find(roomFight.Spectators or {}, lp.UserId) then
+			-- died in there: you'd only be watching, so leave
+			roomNote = ("You died against %s. Better gear or a lower difficulty may help"):format(tostring(roomFight.Boss))
+			Hub:Notify("Boss room", roomNote .. ".")
+			roomInvoke("LeaveFight")
+			roomFight = nil
+			task.wait(3)
+			return true
+		end
+		if roomFight and roomFight.Ended and table.find(roomFight.Alive or {}, lp.UserId) then
+			-- won (or time's up): leave the arena like the Leave button does
+			roomNote = ("Finished %s"):format(tostring(roomFight.Boss))
+			Hub:Notify("Boss room", roomNote .. ".")
+			roomInvoke("LeaveFight")
+			roomFight = nil
+			task.wait(3)
+			return true
+		end
+		local boss, difficulty, payment = nextRoom()
+		if not boss then
+			roomNote = (type(S.RoomBosses) == "table" and #S.RoomBosses > 0) and "No room to open: no free entry left today and no key for your bosses"
+				or "Pick the bosses below"
+			return false
+		end
+		local keeper = NpcAnchors:FindFirstChild(RoomRules.Rooms[boss].Npc)
+		if not keeper then roomNote = "Can't find " .. RoomRules.Rooms[boss].Npc return false end
+		local hrp = character()
+		if hrp and (hrp.Position - keeper.Value.Position).Magnitude > 30 then
+			status = ("Boss room: going to %s"):format(RoomRules.Rooms[boss].Npc)
+			if not flyTo(keeper.Value * CFrame.new(0, 2, -6), function() return S.BossRooms end) then return true end
+		end
+		local key = boss .. "|" .. difficulty .. "|" .. payment
+		local state = roomInvoke("GetState", boss)
+		if not (type(state) == "table" and state.Room) then
+			status = ("Boss room: opening %s (%s, %s)"):format(boss, difficulty, payment == "Free" and "free entry" or "key")
+			local made = roomInvoke("CreateRoom", boss, difficulty, "Private", 1, payment)
+			if made ~= "Created" then
+				roomNote = ("%s %s: the server said %s"):format(boss, difficulty, tostring(made))
+				roomRefused[key] = os.clock() + 120
+				return true
+			end
+			task.wait(1)
+		end
+		local started, why = roomInvoke("StartRoom")
+		if started ~= "Started" then
+			roomNote = ("%s %s: couldn't start (%s)"):format(boss, difficulty, tostring(why or started))
+			roomRefused[key] = os.clock() + 60
+			pcall(function() Elysium.Party.IsClient:Leave(RoomRules.PartyClassName) end) -- the room menu's Leave button
+			return true
+		end
+		roomNote = ("Fighting %s (%s)"):format(boss, difficulty)
+		local t = os.clock()
+		while not inRoomFight() and os.clock() - t < 20 do task.wait(0.5) end
+		return true
+	end
+	end
+
+	---------------------------------------------------------------- auto sea beast
+	-- Two events. World event: every 30 min from level 325 the server publishes where the storm is (the SeaBeastEvent
+	-- attribute, what the compass marker uses), so the hub travels there. Ancestral Waters: the zone's location isn't
+	-- known to the client; the server sets AncestralWaters while you're inside and sends beasts in waves.
+	local seaBeastStep, seaBeastNote = nil, "Off"
+	do
+		local SeaRules = require(RS.Shared.MainModules.Modes.SeaBeastSettings)
+		local BEASTS = { ["Sea Beast"] = true, ["Ancestral Sea Beast"] = true }
+		function seaBeastStep()
+			local hrp = character()
+			if not hrp then return false end
+			local best, close
+			local inside, level = lp:GetAttribute("AncestralWaters") == true, stats().Level
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				local beast = enemy:GetAttribute("OriginalName")
+				-- every beast on the map shows up here: only yours counts (the event's from its level on, the waves when you're in them)
+				if enemy:IsA("Model") and BEASTS[beast] and alive(enemy) and (inside or beast == "Sea Beast" and level >= SeaRules.WorldEvent.MinLevel) then
+					local d = (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude
+					if not close or d < close then best, close = enemy, d end
+				end
+			end
+			if best then
+				seaBeastNote = "Fighting the " .. tostring(best:GetAttribute("OriginalName"))
+				fight(best, "seabeast")
+				collectRewards()
+				return true
+			end
+			if inside then
+				seaBeastNote = "In Ancestral Waters, waiting for the next wave"
+				status = seaBeastNote
+				task.wait(1)
+				return true
+			end
+			local event = lp:GetAttribute("SeaBeastEvent")
+			if level < SeaRules.WorldEvent.MinLevel then
+				seaBeastNote = ("The world event starts at level %d (you're %d). In Ancestral Waters it fights at any level"):format(SeaRules.WorldEvent.MinLevel, level)
+				return false
+			end
+			if typeof(event) ~= "Vector3" then
+				seaBeastNote = "No Sea Beast event right now (one comes every 30 min)"
+				return false
+			end
+			seaBeastNote = "Going to the Sea Beast event"
+			status = seaBeastNote
+			if (hrp.Position - event).Magnitude > 150 then
+				flyTo(CFrame.new(event.X, SEA + 30, event.Z), function() return S.SeaBeast end)
+			else
+				task.wait(1) -- at the storm, the beast hasn't surfaced yet
+			end
+			return true
+		end
+	end
+
+	---------------------------------------------------------------- world: islands, boss hop, codes, shop, alerts
+	local Extras = { islands = {}, bosses = {}, shopItems = {} }
+	do
+		-- islands: the game's own spawn spots ("Default" is the starting island)
+		local Spawns = workspace.IgnoreList.Data.Spawns.PlayerSpawns
+		local LABEL, spots = { Default = "Solmar Island" }, {}
+		for _, spot in ipairs(Spawns:GetChildren()) do
+			if spot:IsA("Model") and not spot:GetAttribute("NoRespawn") then
+				local label = LABEL[spot.Name] or spot.Name
+				spots[label] = spot
+				table.insert(Extras.islands, label)
+			end
+		end
+		table.sort(Extras.islands)
+		function Extras.go(label)
+			Extras.travel = spots[label]
+			if Extras.travel then Hub:Notify("Islands", "Going to " .. label .. ".") end
+		end
+	end
+	do
+		-- bosses you can pick for the server hop (no story, test or dungeon versions)
+		for name, e in pairs(EnemiesInfo) do
+			local args = type(e) == "table" and e.EnemyArguments
+			if args and args.Type == "Boss" and not (name:find("Test") or name:find("Story") or name:find("History") or name:find("^Quest") or name:find("Dungeon") or name:find("Dummy")) then
+				table.insert(Extras.bosses, name)
+			end
+		end
+		table.sort(Extras.bosses)
+		local hopSince, hopAt = nil, 0
+		function Extras.bossHop()
+			local picks = {}
+			for i = 1, 6 do for _, name in ipairs(type(S["HopBosses" .. i]) == "table" and S["HopBosses" .. i] or {}) do picks[name] = true end end
+			if not next(picks) then status = "Boss hop: pick your bosses in World > Travel" return false end
+			local hrp, best, close = character(), nil, nil
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				local lv = enemy:GetAttribute("Level")
+				if hrp and enemy:IsA("Model") and picks[enemy:GetAttribute("OriginalName")] and alive(enemy) and not skipped(enemy) and lv and lv <= stats().Level + S.BossRange then
+					local d = (enemy.HumanoidRootPart.Position - hrp.Position).Magnitude
+					if not close or d < close then best, close = enemy, d end
+				end
+			end
+			if best then hopSince = nil fight(best, "boss") collectRewards() return true end
+			hopSince = hopSince or os.clock()
+			if os.clock() - hopSince > 15 and os.clock() - hopAt > 25 and Hub.ServerHop then -- (the map needs a moment to show its bosses)
+				hopAt = os.clock()
+				status = "Boss hop: none of your bosses here, hopping"
+				hopAway()
+			end
+			return false
+		end
+	end
+	do
+		-- codes: typed in the World tab; automatic redeeming tries each new code once
+		local TRIED = "SXSPECT/vox-seas-codes.json"
+		local function triedCodes()
+			local ok, list = pcall(function() return HttpService:JSONDecode(readfile(TRIED)) end)
+			return ok and type(list) == "table" and list or {}
+		end
+		local redeeming = false
+		Hub:Connect(RE:WaitForChild("Codes").OnClientEvent, function(a, b)
+			if redeeming then Hub:Notify("Codes", tostring(b or a)) end
+		end)
+		function Extras.redeem(onlyNew)
+			local tried = triedCodes()
+			redeeming = true
+			for code in tostring(S.Codes or ""):gmatch("[^,%s]+") do
+				if not (onlyNew and tried[code]) then
+					Elysium.Network:FireServer("Codes", "Redeem", code)
+					tried[code] = true
+					task.wait(2)
+				end
+			end
+			pcall(function() writefile(TRIED, HttpService:JSONEncode(tried)) end)
+			task.wait(2)
+			redeeming = false
+		end
+		task.delay(12, function() if Hub.Alive and S.AutoCodes then pcall(Extras.redeem, true) end end)
+	end
+	do
+		-- shop: what the three weapon dealers sell. Talking to one opens its shop; "Purchase" takes the item's place in the list.
+		-- shortcut: no purchase was made while building this (it spends real gold); check the first buy
+		local ShopInfo = require(RS.Shared.MainModules.Tools.ShopInfo)
+		local DEALERS = { ["Solmar Weapon Shop"] = "Weapon Dealer", ["Circus Town Weapon Shop"] = "Arms Dealer", ["Central Town Gun Shop"] = "Gun Dealer" }
+		local stock = {}
+		for shop, dealer in pairs(DEALERS) do
+			for index, item in ipairs(ShopInfo.Infos[shop].Items) do
+				stock[item.ToolName] = { dealer = dealer, index = index, price = item.Price }
+				table.insert(Extras.shopItems, item.ToolName)
+			end
+		end
+		table.sort(Extras.shopItems)
+		local shopOpen, shopResult, buyCheck, buyFailed = false, nil, 0, {}
+		Hub:Connect(RE:WaitForChild("ShopSystem").OnClientEvent, function(kind, _, ok)
+			if kind == "Open" then shopOpen = true elseif kind == "Close" then shopOpen = false elseif kind == "Result" then shopResult = ok == true end
+		end)
+		function Extras.buyStep()
+			if os.clock() - buyCheck < 5 then return false end
+			buyCheck = os.clock()
+			for _, name in ipairs(type(S.BuyItems) == "table" and S.BuyItems or {}) do
+				local item = stock[name]
+				if item and (buyFailed[name] or 0) < os.clock() and ToolsUtils.GetOwnedAmount(lp, name) == 0 and (data().Monetization.Gold or 0) >= item.price then
+					local anchor = NpcAnchors:FindFirstChild(item.dealer)
+					buyFailed[name] = os.clock() + 300
+					status = ("Auto buy: going to the %s for %s"):format(item.dealer, name)
+					if anchor and flyTo(anchor.Value * CFrame.new(0, 1, -4), function() return S.AutoBuy end) then
+						shopOpen, shopResult = false, nil
+						local conv = Converse:Talk(item.dealer)
+						if conv then pcall(conv.Proceed, conv, 1) task.wait(0.6) pcall(conv.ProcessOption, conv, 1) end
+						local t0 = os.clock()
+						while not shopOpen and os.clock() - t0 < 5 do task.wait(0.2) end
+						if shopOpen then
+							Elysium.Network:FireServer("ShopSystem", "Purchase", item.index, 1)
+							t0 = os.clock()
+							while shopResult == nil and os.clock() - t0 < 5 do task.wait(0.2) end
+							Elysium.Network:FireServer("ShopSystem", "Close")
+							if shopResult then Hub:Notify("Auto buy", "Bought " .. name .. ".") end
+						end
+					end
+					return true
+				end
+			end
+			return false
+		end
+	end
+	do
+		-- Discord alerts: only to a real Discord webhook, a message at a time so Discord doesn't refuse them
+		local queue = {}
+		function Extras.validWebhook(url)
+			url = tostring(url or "")
+			return url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+") ~= nil or url:match("^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+") ~= nil
+		end
+		function Extras.alert(text, force)
+			if (S.Webhook or force) and Extras.validWebhook(S.WebhookUrl) then table.insert(queue, text) return true end
+			return false
+		end
+		task.spawn(function()
+			local send = (Hub.Exec or {}).request
+			local level, fruits, owned = nil, {}, nil
+			local nextCheck = 0
+			while Hub.Alive do
+				local text = table.remove(queue, 1)
+				if text and send then
+					pcall(send, { Url = S.WebhookUrl, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
+						Body = HttpService:JSONEncode({ username = "SXSPECT", content = text }) })
+				end
+				if os.clock() >= nextCheck then
+					nextCheck = os.clock() + 5
+					pcall(function()
+						local now = stats().Level
+						if level and now > level then Extras.alert("Reached level " .. now .. " in Vox Seas") end
+						level = now
+						for _, fruit in ipairs(droppedFruits()) do
+							if not fruits[fruit] then fruits[fruit] = true Extras.alert(fruit.Name .. " dropped on the map") end
+						end
+						local have = {}
+						for _, g in ipairs(ownedItems()) do
+							if (RARITY[g.info.Rarity] or 0) >= RARITY.Legendary then
+								have[g.item.Name] = true
+								if owned and not owned[g.item.Name] then Extras.alert(("New %s item: %s"):format(tostring(g.info.Rarity), g.item.Name)) end
+							end
+						end
+						owned = have
+					end)
+				end
+				task.wait(2)
+			end
+		end)
+
+	end
+	do
+		-- Marine Forts (game 0.5): every hour one of 4 forts opens for 20 min for level 325+. While RaidState is "Open"
+		-- the waves (Fort Marine ...) and Commodore Garrick (Fort Commander Ironclad) are fought; once "Completed",
+		-- you open the vault and then your own chests, each from close by. Who dealt 1% of the commander's damage loots.
+		-- shortcut: written from the game's FortRaid script; the test account was under level 325, so no raid was played
+		local Forts = workspace:WaitForChild("Map"):WaitForChild("Areas"):FindFirstChild("Marine Forts")
+		local looted = {} -- "fort/end time" -> true once its vault and chests are done
+		Extras.fortNote = "Off"
+		local function nearestNamed(at, pattern)
+			local best, close
+			for _, d in ipairs(Forts:GetDescendants()) do
+				if (d:IsA("Model") or d:IsA("BasePart")) and d.Name:find(pattern) then
+					local p = d:IsA("BasePart") and d.Position or d:GetPivot().Position
+					local dist = (p - at).Magnitude
+					if dist < 400 and (not close or dist < close) then best, close = p, dist end
+				end
+			end
+			return best
+		end
+		function Extras.fortStep()
+			if not Forts then Extras.fortNote = "No Marine Forts in this server" return false end
+			local state, at, fort = Forts:GetAttribute("RaidState"), Forts:GetAttribute("ActivePosition"), Forts:GetAttribute("ActiveFort")
+			if stats().Level < 325 then Extras.fortNote = "Marine Forts open from level 325" return false end
+			local key = tostring(fort) .. "/" .. tostring(Forts:GetAttribute("RaidEndsAt"))
+			if (state ~= "Open" and state ~= "Completed") or typeof(at) ~= "Vector3" or looted[key] then
+				local nextAt = Forts:GetAttribute("NextOpenAt")
+				Extras.fortNote = type(nextAt) == "number" and ("Next Marine Fort in %d min"):format(math.max(nextAt - workspace:GetServerTimeNow(), 0) / 60) or "No Marine Fort open"
+				return false
+			end
+			local hrp = character()
+			if not hrp then return false end
+			local keepGoing = function() return S.Fort end
+			if (hrp.Position - at).Magnitude > 300 then
+				status = "Marine Fort: going to " .. tostring(fort)
+				flyTo(CFrame.new(at + Vector3.new(0, 30, 0)), keepGoing)
+				return true
+			end
+			if state == "Open" then
+				local best, close
+				for _, enemy in ipairs(Enemies:GetChildren()) do
+					local name = tostring(enemy:GetAttribute("OriginalName"))
+					if enemy:IsA("Model") and name:find("^Fort ") and alive(enemy) and not skipped(enemy) then
+						local d = (enemy.HumanoidRootPart.Position - at).Magnitude
+						if d < 450 and (not close or d < close) then best, close = enemy, d end
+					end
+				end
+				if best then fight(best, best:GetAttribute("IsBoss") and "boss" or "fort") return true end
+				status = ("Marine Fort: wave %s/%s, waiting for the next one"):format(tostring(Forts:GetAttribute("RaidWave")), tostring(Forts:GetAttribute("RaidWaves")))
+				task.wait(1)
+				return true
+			end
+			-- completed: the vault first, then each chest
+			for _, what in ipairs({ { "MarineFortVault", "Vault", "Opening the vault" }, { "MarineFortChest", "Chest", "Opening a chest" } }) do
+				if Interaction.Contexts[what[1]] then
+					status = "Marine Fort: " .. what[3]:lower()
+					interact({ [what[1]] = true })
+					task.wait(what[1] == "MarineFortVault" and 6 or 1.5)
+					return true
+				end
+			end
+			local spot = nearestNamed(hrp.Position, "Vault") or nearestNamed(hrp.Position, "Chest")
+			if spot and (spot - hrp.Position).Magnitude > 6 then
+				status = "Marine Fort: going to the vault"
+				flyTo(standBeside(spot), keepGoing)
+				return true
+			end
+			looted[key] = true -- nothing left to open here
+			Hub:Notify("Marine Fort", "Done with " .. tostring(fort) .. ".")
+			return true
+		end
+
+		-- Enemy ships: pirate and skeleton ships sail the open sea (game 0.5: skeleton ships give double rewards, and
+		-- crews drop chest keys). Their crew carries the EnemyShipCrew tag.
+		local CollectionService = game:GetService("CollectionService")
+		function Extras.shipStep()
+			local hrp, level = character(), stats().Level
+			if not hrp then return false end
+			local best, close
+			for _, crew in ipairs(CollectionService:GetTagged("EnemyShipCrew")) do
+				if crew:IsA("Model") and crew:IsDescendantOf(Enemies) and alive(crew) and not skipped(crew) and (crew:GetAttribute("Level") or 0) <= level + 10 then
+					local d = (crew.HumanoidRootPart.Position - hrp.Position).Magnitude
+					if d < 4000 and (not close or d < close) then best, close = crew, d end
+				end
+			end
+			if not best then return false end
+			fight(best, "ship")
+			collectRewards()
+			return true
+		end
+	end
+	-- one step of the main loop; true when it used the character
+	function Extras.step()
+		local spot = Extras.travel
+		if spot then
+			Extras.travel = nil
+			status = "Travelling to " .. spot.Name
+			flyTo(spot:GetPivot() * CFrame.new(0, 6, 0))
+			return true
+		end
+		if S.AutoBuy and Extras.buyStep() then return true end
+		if S.Fort and Extras.fortStep() then return true end
+		if S.Ships and Extras.shipStep() then return true end
+		return S.BossHop and Extras.bossHop() or false
+	end
+
+	---------------------------------------------------------------- main loop
+	task.spawn(function()
+		while Hub.Alive do
+			local ok, err = pcall(function()
+				if S.Stats then spendStats() end
+				if S.FruitStore then storeFruits() end
+				fruitWatch()
+				if sniping then return end -- the sniper has the character
+				if S.Fishing then fishOnce() return end -- stays put at its spot: flying off for fruits or chests would lose it
+				if os.clock() < returnPauseUntil and farmOn() then
+					release()
+					status = ("The game sent you back to spawn. Farming again in %d s"):format(returnPauseUntil - os.clock())
+					task.wait(1)
+					return
+				end
+				if Extras.step() then return end
+				if S.BossRooms and roomStep() then return end -- (in an arena nothing else may move you)
+				if S.SeaBeast and seaBeastStep() then return end
+				if S.FruitGrab and grabFruit() then return end
+				if S.Chests and grabChest() then return end
+				if S.Craft and craftReady() then return end
+				if not (S.Farm or S.Quest or S.Boss or S.Chapter or S.Treasure or S.FruitGrab or S.Chests or S.Craft) then
+					release()
+					status = S.Fort and Extras.fortNote or S.SeaBeast and seaBeastNote or S.Ships and "Enemy ships: no crew in range right now" or "Idle"
+					return
+				end
+				if (S.Chapter or S.Quest) and setSpawnHere() then return end
+				-- chapter first; a parked chapter (stuck or too hard) falls through to grinding
+				if (S.Chapter or S.Treasure) and os.clock() >= chapterParkedUntil and doChapter() then return end
+				if grinding() and dropWorseQuest() then return end
+				if grinding() and not activeGrinding() then takeQuest(grinding) return end
+				-- materials for Auto craft come before plain mob farming, after chapters and quests
+				if S.Craft and S.CraftFarm and not grinding() and farmMaterials() then collectRewards() return end
+				local enemy, why = pickEnemy()
+				if enemy then fight(enemy, why) elseif S.Farm or grinding() or S.Boss then status = why == "quest" and "Waiting for your quest's mobs to respawn" or "No enemy for your level nearby" end
+				collectRewards()
+			end)
+			if not ok then status = "Error: " .. tostring(err) end
+			task.wait(0.2)
+		end
+	end)
+
+	---------------------------------------------------------------- mob + fruit ESP
+	do
+	local espFolder, marks = nil, {}
+	local function folder()
+		if not (espFolder and espFolder.Parent) then
+			espFolder = Instance.new("Folder")
+			espFolder.Name = "SXSPECT_ESP"
+			espFolder.Parent = lp:WaitForChild("PlayerGui")
+			marks = {}
+		end
+		return espFolder
+	end
+	local function label(part, text, color)
+		local gui = Instance.new("BillboardGui")
+		gui.Adornee = part
+		gui.AlwaysOnTop = true
+		gui.Size = UDim2.fromOffset(170, 36)
+		gui.StudsOffset = Vector3.new(0, 3, 0)
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.fromScale(1, 1)
+		t.BackgroundTransparency = 1
+		t.Font = Enum.Font.GothamBold
+		t.TextScaled = true
+		t.TextStrokeTransparency = 0.3
+		t.TextColor3 = color
+		t.Text = text
+		t.Parent = gui
+		gui.Parent = folder()
+		return gui
+	end
+	local function refreshEsp()
+		folder()
+		local want, level = {}, stats().Level
+		if S.MobEsp then
+			for _, enemy in ipairs(Enemies:GetChildren()) do
+				local lv = enemy:GetAttribute("Level")
+				if enemy:IsA("Model") and alive(enemy) and enemy:GetAttribute("Render") and lv then
+					local color = enemy:GetAttribute("IsBoss") and Color3.fromRGB(255, 80, 200) or lv > level + 5 and Color3.fromRGB(255, 80, 80)
+						or lv < level - 10 and Color3.fromRGB(160, 160, 160) or Color3.fromRGB(120, 230, 120)
+					want[enemy.HumanoidRootPart] = { tostring(enemy:GetAttribute("OriginalName") or enemy.Name) .. "  L" .. lv, color }
+				end
+			end
+		end
+		if S.FruitEsp then
+			for _, fruit in ipairs(droppedFruits()) do want[fruit.Handle] = { fruit.Name, Color3.fromRGB(255, 200, 40) } end
+		end
+		for part, gui in pairs(marks) do
+			if not want[part] or not part.Parent then gui:Destroy() marks[part] = nil end
+		end
+		for part, info in pairs(want) do
+			if not marks[part] then marks[part] = label(part, info[1], info[2]) end
+		end
+	end
+	Hub:OnStop(function() if espFolder then espFolder:Destroy() end end)
+	task.spawn(function() while Hub.Alive do pcall(refreshEsp) task.wait(0.5) end end)
+	end
+
+	---------------------------------------------------------------- UI
+	-- Farming: Farm (what to farm, status, progress) | Bosses | Combat (how to fight)
+	-- Character: Gear & Stats | Forge
+	-- Loot & Visuals: Rewards | Fruits | ESP
+	local Status, QuestInfo, ChapterInfo, RoomInfo, Info, CraftInfo -- (what the refresh loop below writes to)
+	function Extras.buildFarmTab()
+	local weapons = weaponNames()
+	local Farm, BossPage, SeaPage, CombatPage = Hub:Tab("Farming", nil, { "Farm", "Bosses", "Sea", "Combat" })
+	Farm:CreateSection("Auto farm", "left")
+	Hub:Toggle(Farm, "Chapter Farm", "Chapter", "Plays your story chapter step by step. A step that's too hard waits 5 min while it does quests")
+	Hub:Toggle(Farm, "Auto Quest", "Quest", "Takes the best grinding quest for your level and kills what it needs")
+	Hub:Toggle(Farm, "Auto Farm Mobs", "Farm", "Fights the nearest mobs around your level")
+	Hub:Slider(Farm, "Mobs down to (levels under you)", "LevelRange", 0, 50, 15)
+	Hub:Paragraph(Farm, "Good to know", "Chapter Farm and Auto Quest set your spawn on each island they work on.")
+	Farm:CreateSection("Right now", "right")
+	Status = Hub:Paragraph(Farm, "Status", "Idle")
+	Farm:CreateSection("Progress", "right")
+	QuestInfo = Hub:Paragraph(Farm, "Quest", "...")
+	ChapterInfo = Hub:Paragraph(Farm, "Chapter", "...")
+
+	BossPage:CreateSection("Bosses", "left")
+	Hub:Toggle(BossPage, "Auto Boss", "Boss", "Fights bosses you can handle before anything else")
+	Hub:Slider(BossPage, "Bosses up to (levels over you)", "BossRange", 0, 50, 5)
+	SeaPage:CreateSection("Sea events", "left")
+	Hub:Toggle(SeaPage, "Auto Sea Beast", "SeaBeast", "World event (level 325+): goes to the storm and fights the beast. Ancestral Waters: fights the waves once you're inside. Other farming continues between events")
+	Hub:Toggle(SeaPage, "Auto Marine Fort", "Fort", "Every hour a fort opens for 20 min (level 325+): clears the waves and Commodore Garrick, then opens the vault and your chests")
+	SeaPage:CreateSection("At sea", "right")
+	Hub:Toggle(SeaPage, "Auto enemy ships", "Ships", "Fights the crews of pirate and skeleton ships at sea (skeleton ships give double rewards)")
+	Hub:Toggle(SeaPage, "Treasure maps", "Treasure", "Plays the treasure maps you have: digs at the circle, beats the skeletons, unearths the chest")
+	BossPage:CreateSection("Boss rooms", "right")
+	Hub:Toggle(BossPage, "Auto boss rooms", "BossRooms", "Opens a private room for the bosses below at the highest difficulty your level allows (free daily entry first, then keys) and fights it")
+	Hub:MultiDropdown(BossPage, "Room bosses", "RoomBosses", ROOM_BOSSES, "In this order")
+	RoomInfo = Hub:Paragraph(BossPage, "Room status", "Off")
+
+	CombatPage:CreateSection("Weapon", "left")
+	WeaponPick = Hub:Dropdown(CombatPage, "Weapon", "Weapon", #weapons > 0 and weapons or { "Combat" },
+		table.find(weapons, "Combat") and "Combat" or weapons[1] or "Combat", "What you attack with")
+	Hub:Button(CombatPage, "Refresh weapon list", function() pcall(WeaponPick.Set, WeaponPick, { Options = weaponNames() }) end)
+	Hub:Dropdown(CombatPage, "Attack from", "AttackFrom", { "Behind", "Above", "Below", "Front" }, "Above", "Where you stay while hitting (Below = under the ground)")
+	Hub:Slider(CombatPage, "Attack distance", "AttackDistance", 2, 10, 7)
+	CombatPage:CreateSection("Movement", "left")
+	Hub:Slider(CombatPage, "Fly speed", "TweenSpeed", 30, 300, 120)
+	CombatPage:CreateSection("Skills", "right")
+	Hub:Toggle(CombatPage, "Auto ability", "Ability", "Uses your skills and turns haki on")
+	Hub:Toggle(CombatPage, "Auto dodge", "Dodge", "Steps out of boss attack zones")
+	CombatPage:CreateSection("Mastery", "right")
+	Hub:Toggle(CombatPage, "Auto mastery", "Mastery", "Only in Auto Farm Mobs")
+	Hub:Toggle(CombatPage, "Swords and Combat", "MasterySwords")
+	Hub:Toggle(CombatPage, "Guns", "MasteryGuns")
+	Hub:Toggle(CombatPage, "Eaten fruit", "MasteryFruits")
+
+	end
+	Extras.buildFarmTab()
+	function Extras.buildCharacterTab()
+	local Gear, Forge = Hub:Tab("Character", nil, { "Gear & Stats", "Forge" })
+	Gear:CreateSection("Gear", "left")
+	Hub:Toggle(Gear, "Equip best gear", "AutoGear", "Keeps your best accessories, sword, gun, fighting style and boat on, and fights with the hardest-hitting sword or style")
+	Hub:Dropdown(Gear, "Gear build", "GearBuild", { "Sword", "Strength", "Gun", "DevilFruit" }, "Sword", "The stat your gear should boost")
+	Gear:CreateSection("You", "left")
+	Info = Hub:Paragraph(Gear, "Level and stats", "...")
+	Gear:CreateSection("Stats", "right")
+	Hub:Toggle(Gear, "Auto stats", "Stats", "Spends free stat points split by the percentages below (they don't have to add up to 100)")
+	for _, stat in ipairs({ "Strength", "Endurance", "Sword", "Gun", "DevilFruit" }) do
+		Hub:Slider(Gear, (stat == "DevilFruit" and "Vox Fruit" or stat) .. " %", "StatPct" .. stat, 0, 100, stat == "Sword" and 100 or 0)
+	end
+	Forge:CreateSection("Auto craft", "left")
+	Hub:Toggle(Forge, "Auto craft", "Craft", "Goes to the nearest Blacksmith whose forge is high enough and crafts what you choose below as soon as you have the materials and gold")
+	Hub:Toggle(Forge, "Better gear for my build", "CraftGear", "Crafts accessories and swords that beat what you own (for Gear build, in Gear & Stats). Needs the item's recipe learned")
+	Hub:Toggle(Forge, "All boss keys", "CraftKeys", "Crafts every boss key of the difficulty below whenever you have its materials (it only farms for the bosses you pick on the right)")
+	Hub:Dropdown(Forge, "Key difficulty", "KeyLevel", KEY_LEVELS, "Normal")
+	Hub:Toggle(Forge, "Upgrade my gear", "CraftUpgrade", "On each forge visit, upgrades the gear you wear when you have the Forge Embers and gold")
+	Hub:Toggle(Forge, "Farm missing materials", "CraftFarm", "Kills the mobs that drop what's missing. Chapter Farm and Auto Quest go first")
+	Forge:CreateSection("Right now", "right")
+	CraftInfo = Hub:Paragraph(Forge, "Forge", "Off")
+	Forge:CreateSection("Pick what to craft (these go first)", "right")
+	for _, picker in ipairs(PICKERS) do
+		Hub:MultiDropdown(Forge, picker == "Weapons" and "Swords, guns" or (picker == "Materials" or picker == "Boots") and picker or picker .. "s", "Craft" .. picker, craftable(picker))
+	end
+	Hub:MultiDropdown(Forge, "Boss keys", "CraftKeyBosses", keyBosses(), "Keys of the difficulty on the left")
+
+	end
+	Extras.buildCharacterTab()
+	function Extras.buildLootTab()
+	local LootPage, FruitPage, EspPage = Hub:Tab("Loot & Visuals", nil, { "Rewards", "Fruits", "ESP" })
+	LootPage:CreateSection("Rewards", "left")
+	Hub:Toggle(LootPage, "Auto level rewards", "LevelRewards", "Claims every Level Milestone reward you reach")
+	Hub:Toggle(LootPage, "Auto chests", "Chests", "Opens chests when they appear (untested)")
+	LootPage:CreateSection("Fishing", "right")
+	Hub:Toggle(LootPage, "Auto fishing", "Fishing", "Stand at the sea's edge with your Fishing Rod: it casts, waits for a bite and wins the reel bar. Farming waits while it's on")
+	FruitPage:CreateSection("Fruits", "left")
+	Hub:Toggle(FruitPage, "Fruit notifier", "FruitNotify", "Tells you when a fruit drops on the map")
+	Hub:Toggle(FruitPage, "Auto pick up fruits", "FruitGrab", "Flies to dropped fruits and picks them up")
+	Hub:Toggle(FruitPage, "Auto store fruits", "FruitStore", "Stores fruits you pick up; if storage is full, keeps them in your inventory and tells you")
+	FruitPage:CreateSection("Fruit sniper", "right")
+	-- (hopping needs the executor to start the hub again in the next server; the stub hub used in tests has no Exec)
+	if not Hub.Exec or Hub.Exec.queueOnTeleport then
+		Hub:Toggle(FruitPage, "Fruit sniper", "FruitSniper", "Picks up the fruits below, stores them, then hops to the emptiest server it hasn't been to in the last hour. The hub starts again by itself after each hop")
+	else
+		Hub:Unavailable(FruitPage, "Fruit sniper", "starting a script again after a server hop")
+	end
+	Hub:MultiDropdown(FruitPage, "Fruits", "SnipeFruits", FRUITS)
+	EspPage:CreateSection("ESP", "left")
+	Hub:Toggle(EspPage, "Mob ESP", "MobEsp", "Names and levels through walls: green = your range, red = too strong, pink = boss")
+	Hub:Toggle(EspPage, "Fruit ESP", "FruitEsp", "Shows dropped fruits through walls")
+	end
+	Extras.buildLootTab()
+	function Extras.buildWorldTab() -- (a function of its own: this file is at Luau's limit of 200 locals)
+	local Travel, Shop, Alerts = Hub:Tab("World", nil, { "Travel", "Shop", "Alerts" })
+	-- (the UI's dropdowns don't scroll, so long lists are split up)
+	local function chunks(list, size)
+		local out = {}
+		for i = 1, #list, size do out[#out + 1] = { table.unpack(list, i, math.min(i + size - 1, #list)) } end
+		return out
+	end
+	Travel:CreateSection("Islands", "left")
+	for i, part in ipairs(chunks(Extras.islands, 9)) do
+		local key = "Island" .. i
+		Hub:Dropdown(Travel, "Islands " .. i, key, part, part[1])
+		Hub:Button(Travel, "Go to this island", function() Extras.go(S[key]) end)
+	end
+	Travel:CreateSection("Boss server hop", "right")
+	if not Hub.Exec or Hub.Exec.queueOnTeleport then
+		Hub:Toggle(Travel, "Boss server hop", "BossHop", "Fights the bosses you pick; when none is in this server it hops to another one. Bosses over your level range are skipped")
+	else
+		Hub:Unavailable(Travel, "Boss server hop", "starting a script again after a server hop")
+	end
+	for i, part in ipairs(chunks(Extras.bosses, 9)) do
+		if i <= 6 then Hub:MultiDropdown(Travel, "Bosses " .. i, "HopBosses" .. i, part) end
+	end
+	Shop:CreateSection("Codes", "left")
+	Hub:Textbox(Shop, "Codes", "Codes", "CODE1, CODE2")
+	Hub:Toggle(Shop, "Auto redeem new codes", "AutoCodes", "Tries each new code once when the hub starts")
+	Hub:Button(Shop, "Redeem codes", function() Extras.redeem(false) end)
+	Shop:CreateSection("Auto buy", "right")
+	Hub:Toggle(Shop, "Auto buy", "AutoBuy", "Goes to the dealer and buys what you pick once you have the gold, if you don't own it yet")
+	Hub:MultiDropdown(Shop, "Items", "BuyItems", Extras.shopItems)
+	Alerts:CreateSection("Discord alerts", "left")
+	if Hub.Exec and not Hub.Exec.request then return Hub:Unavailable(Alerts, "Discord alerts", "web requests") end
+	Hub:Toggle(Alerts, "Discord alerts", "Webhook", "Sends level ups, dropped fruits and new Legendary or better items to your webhook")
+	Hub:Textbox(Alerts, "Webhook URL", "WebhookUrl", "https://discord.com/api/webhooks/...")
+	Hub:Button(Alerts, "Send a test message", function()
+		Hub:Notify("Discord alerts", Extras.alert("SXSPECT test message", true) and "Test message sent." or "That isn't a Discord webhook URL.")
+	end)
+	end
+	Extras.buildWorldTab()
+
+	local startLevel = stats().Level
+	task.spawn(function()
+		while Hub.Alive do
+			local paused = S.Chapter and os.clock() < chapterParkedUntil
+				and ("Chapter paused %d s: %s Grinding quests meanwhile.\n"):format(math.floor(chapterParkedUntil - os.clock()), chapterParkReason) or ""
+			-- the game publishes where the server has you; when that's far off, nothing you do here counts (doors stay
+			-- shut, mobs stay asleep), which otherwise looks like the farm just stopped
+			local server, hrp = lp:GetAttribute("ServerPosition"), character()
+			local lag = typeof(server) == "Vector3" and hrp and (hrp.Position - server).Magnitude or 0
+			-- (animations like breaking rocks park you far below the map: not a lag)
+			local stale = lag > 150 and hrp.Position.Y > -10000 and os.clock() >= returnPauseUntil
+				and ("The server still has you %d studs back (it isn't taking your movement), so doors and mobs won't react here.\n"):format(lag) or ""
+			pcall(Status.Set, Status, { Text = stale .. paused .. status .. "\nKills this session: " .. kills .. (S.Dodge and ("   Dodged: " .. dodges) or "") })
+			pcall(function()
+				local d, st = data(), stats()
+				local rep = lp:FindFirstChild("leaderstats") and lp.leaderstats:FindFirstChild("Reputation")
+				Info:Set({ Text = ("Level %d (+%d this session)   XP %d\nStats: Strength %d, Endurance %d, Sword %d, Gun %d, Devil Fruit %d\nFree stat points: %s\nBounty %s   Reputation %s\nFruits seen: %d")
+					:format(st.Level, st.Level - startLevel, st.XP, st.Strength, st.Endurance, st.Sword, st.Gun, st.DevilFruit,
+						tostring(StatUtils.GetAvailablePoints({})), tostring(d.Combat and d.Combat.Bounty or 0), tostring(rep and rep.Value or "?"), fruitsSeen) })
+				local name = activeGrinding()
+				local text = "No grinding quest"
+				if name then
+					local q, progress = QuestsInfo[name], (d.Quests.Actives[name] or {})[1] or {}
+					local parts = {}
+					for i, objective in ipairs(q.SubQuests[1].Objectives) do
+						table.insert(parts, ("%s %d/%d"):format(tostring(objective.ObjectiveID):gsub("^Defeat_", ""), progress[i] or 0, objective.Goal or 1))
+					end
+					text = name .. "\n" .. table.concat(parts, ", ")
+				end
+				local suggested = questFor(st.Level)
+				QuestInfo:Set({ Text = text .. "\nBest quest for your level: " .. tostring(suggested) })
+				local chapter, q = activeChapter()
+				local chapterText = "No active chapter"
+				if chapter then
+					local step, _, objective, done = chapterObjective(chapter, q)
+					chapterText = ("%s — %s\nStep %s/%d: %s %s/%s"):format(tostring(q.SubTitle or q.Title), tostring(q.Title), tostring(step), #q.SubQuests,
+						tostring(objective and objective.ObjectiveID or "done"), tostring(done or "-"), tostring(objective and objective.Goal or "-"))
+					if os.clock() < chapterParkedUntil then chapterText ..= ("\nPaused %d s more: %s"):format(math.floor(chapterParkedUntil - os.clock()), chapterParkReason) end
+				end
+				ChapterInfo:Set({ Text = chapterText })
+			end)
+			pcall(function()
+				RoomInfo:Set({ Text = not S.BossRooms and "Off" or (roomNote .. ("\nFree entry today: %s"):format(freeEntryLeft() and "not used yet" or "used")) })
+			end)
+			pcall(function()
+				if not S.Craft then CraftInfo:Set({ Text = "Off" }) return end
+				local lines = {}
+				for i, target in ipairs(craftTargets()) do
+					if i > 6 then table.insert(lines, "...") break end
+					local found, why = nextCraft(target.name, 1, 0) -- (found: `why` is only how many)
+					table.insert(lines, ("%s: %s"):format(target.name, found and "ready" or tostring(why):gsub("(%l)(%u)", "%1 %2"):lower()))
+				end
+				local gearNote = S.CraftGear and #betterGear() == 0 and "\nNo better gear to craft yet. Gear needs its recipe learned first (recipes drop from bosses)." or ""
+				CraftInfo:Set({ Text = (#lines > 0 and table.concat(lines, "\n") or "Nothing to craft: pick items, or turn on gear or keys") .. gearNote .. "\n\n" .. craftNote })
+			end)
+			task.wait(0.5)
+		end
+	end)
+end
+
+end)()
+
+----------------------------------------------------------------------------------------------------------------
+-- PART 3: connection (what the loader did with the two files)
+----------------------------------------------------------------------------------------------------------------
+local Hub = createHub(SXSPECT_INFO)
+
+local okGame, gameError = pcall(buildGame, Hub)
+if not okGame then
+	Hub.LoadError = tostring(gameError) -- shown by "Executor check" in Misc > Server
+	warn("SXSPECT: the Vox Seas script failed to load: " .. tostring(gameError))
+	Hub:Notify("SXSPECT", "The Vox Seas script failed to load. See the Error tab.")
+	pcall(function()
+		local Err = Hub:Tab("Error", nil, { "Details" })
+		Err:CreateSection("Why Vox Seas did not load", "left")
+		Hub:Paragraph(Err, "Error", tostring(gameError))
+		Hub:Paragraph(Err, "Require", "Game modules (require): " .. tostring(Hub.Exec.requireWay))
+		if Hub.Exec.clipboard then pcall(Hub.Exec.clipboard, tostring(gameError)) end
+	end)
+end
+
+Hub:Finish() -- Misc tab, box heights, then the saved settings
+
